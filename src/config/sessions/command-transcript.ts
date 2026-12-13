@@ -106,25 +106,22 @@ export function prepareCommandTranscriptReply(rawCommandText: string, replyText:
   return redactCommandTranscriptText(normalizeCommandTranscriptText(rawCommandText), replyText);
 }
 
-type CommandExchangeParams = Pick<
+type CommandExchangeOwnerParams = Pick<
   Parameters<typeof appendAssistantMessageToSessionTranscript>[0],
-  | "agentId"
-  | "sessionKey"
-  | "expectedSessionId"
-  | "expectedLifecycleRevision"
-  | "expectedWriterRunId"
-  | "storePath"
-  | "config"
-  | "assertCurrent"
-  | "beforeMessageWrite"
-  | "contextFreeCommand"
-> & {
-  commandText: string;
-  replyText: string;
-  commandId: string;
-  replyId: string;
-  commandInputCommitted?: boolean;
-};
+  "agentId" | "sessionKey" | "storePath" | "config" | "contextFreeCommand" | "expectedWriterRunId"
+>;
+
+type CommandExchangeParams = CommandExchangeOwnerParams &
+  Pick<
+    Parameters<typeof appendAssistantMessageToSessionTranscript>[0],
+    "expectedSessionId" | "expectedLifecycleRevision" | "assertCurrent" | "beforeMessageWrite"
+  > & {
+    commandText: string;
+    replyText: string;
+    commandId: string;
+    replyId: string;
+    commandInputCommitted?: boolean;
+  };
 
 export function recordCommittedCommandExchange(params: CommandExchangeParams) {
   return recordCommandExchange(params);
@@ -132,7 +129,12 @@ export function recordCommittedCommandExchange(params: CommandExchangeParams) {
 
 const MAX_DEFERRED_COMMAND_EXCHANGE_WAITS = 8;
 
-function resolveExchangeTarget(params: CommandExchangeParams): SessionTarget | undefined {
+type DeferredTranscriptRunParams = CommandExchangeOwnerParams & {
+  persistDeferredInput?: () => Promise<unknown>;
+  onDeferredSettled?: () => void;
+};
+
+function resolveExchangeTarget(params: CommandExchangeOwnerParams): SessionTarget | undefined {
   const sessionKey = params.sessionKey.trim();
   try {
     const agentId =
@@ -150,7 +152,7 @@ function resolveExchangeTarget(params: CommandExchangeParams): SessionTarget | u
 }
 
 function shouldDeferUntilActiveTurnSettles(
-  params: CommandExchangeParams,
+  params: CommandExchangeOwnerParams,
   target: SessionTarget | undefined,
 ): boolean {
   if (params.contextFreeCommand === true || params.expectedWriterRunId) {
@@ -176,29 +178,98 @@ async function recordDeliveredCommandExchangeNow(params: CommandExchangeParams) 
   }
 }
 
-async function recordAfterActiveTurnSettles(
-  params: CommandExchangeParams,
+async function commitAcknowledgedCommandInput(
+  params: DeferredTranscriptRunParams,
+): Promise<unknown> {
+  if (!params.persistDeferredInput) {
+    return {};
+  }
+  try {
+    return (await params.persistDeferredInput()) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function runAfterActiveTurnSettles(
+  params: CommandExchangeOwnerParams,
   target: SessionTarget | undefined,
+  run: () => Promise<unknown>,
 ) {
   for (let attempt = 0; attempt < MAX_DEFERRED_COMMAND_EXCHANGE_WAITS; attempt += 1) {
     await waitForSessionRunIdle(params.sessionKey, undefined, target ? { target } : undefined);
     if (!shouldDeferUntilActiveTurnSettles(params, target)) {
-      return await recordDeliveredCommandExchangeNow(params);
+      return await run();
     }
   }
   logVerbose("Command transcript recording skipped: session stayed busy after delivery");
   return { ok: false as const, reason: "session stayed busy" };
 }
 
+const deferredGatewayExchangeTail = new Map<string, Promise<unknown>>();
+
+function deferredGatewayExchangeKey(
+  params: CommandExchangeOwnerParams,
+  target: SessionTarget | undefined,
+): string {
+  return target
+    ? `${target.storeScope}\u0000${target.sessionKey}\u0000${target.agentId ?? ""}`
+    : `${params.storePath ?? ""}\u0000${params.sessionKey.trim()}`;
+}
+
+export function deferGatewayTranscriptAppendAfterActiveTurn(
+  params: DeferredTranscriptRunParams,
+  append: (receipt: unknown) => Promise<unknown>,
+): void {
+  const target = resolveExchangeTarget(params);
+  const queueKey = deferredGatewayExchangeKey(params, target);
+  const previous = deferredGatewayExchangeTail.get(queueKey) ?? Promise.resolve();
+  const run = previous
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        await runAfterActiveTurnSettles(params, target, async () => {
+          const receipt = await commitAcknowledgedCommandInput(params);
+          if (!receipt) {
+            logVerbose("Command transcript recording skipped: acknowledged input did not persist");
+            return { ok: false as const, reason: "acknowledged input did not persist" };
+          }
+          return await append(receipt);
+        });
+      } catch {
+        logVerbose("Command transcript recording failed after delivery");
+      } finally {
+        params.onDeferredSettled?.();
+      }
+    });
+  deferredGatewayExchangeTail.set(queueKey, run);
+  const forget = () => {
+    if (deferredGatewayExchangeTail.get(queueKey) === run) {
+      deferredGatewayExchangeTail.delete(queueKey);
+    }
+  };
+  void run.then(forget, forget);
+}
+
+export function shouldDeferDeliveredCommandExchange(params: CommandExchangeOwnerParams): boolean {
+  const target = resolveExchangeTarget(params);
+  if (shouldDeferUntilActiveTurnSettles(params, target)) {
+    return true;
+  }
+  return deferredGatewayExchangeTail.has(deferredGatewayExchangeKey(params, target));
+}
+
 export async function recordDeliveredCommandExchange(params: CommandExchangeParams) {
   const target = resolveExchangeTarget(params);
   if (shouldDeferUntilActiveTurnSettles(params, target)) {
-    void recordAfterActiveTurnSettles(params, target).catch(() => {
+    void runAfterActiveTurnSettles(params, target, () =>
+      recordDeliveredCommandExchangeNow(params),
+    ).catch(() => {
       logVerbose("Command transcript recording failed after delivery");
     });
     return { ok: false as const, reason: "deferred until the active turn settles" };
   }
-  return await recordDeliveredCommandExchangeNow(params);
+  return recordDeliveredCommandExchangeNow(params);
 }
 
 async function recordCommandExchange(params: CommandExchangeParams) {
