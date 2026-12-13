@@ -176,6 +176,7 @@ export function createAgentHarnessHostCapabilities(params: AgentHarnessHostCapab
       : undefined;
   const callerIdentity = createAdmittedGatewayToolCallerIdentity({
     admittedRunContext: attempt.admittedRunContext,
+    requesterOrigin: attempt.requesterOrigin,
     receiptAuthority: assertActive,
     approvalSignals: [lifetime.signal, ...(attemptSignal ? [attemptSignal] : [])],
     agentId: attempt.agentId,
