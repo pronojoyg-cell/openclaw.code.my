@@ -119,7 +119,7 @@ export async function restoreWorkerProvisionOperator(
     : admitStart(params, "operator.write", "create this worker");
 }
 
-/** Admission only narrows scopes; a start also needs its grant. Channel senders need none. */
+/** Scheduled and write starts require their scope even for a recovered channel sender. */
 async function admitStart(
   params: QueuedRecoveryParams,
   grant: "operator.sessions.write" | "operator.talk" | "operator.cron" | "operator.write",
@@ -129,7 +129,7 @@ async function admitStart(
   const admitted = await admitQueuedSource(params, originStartGrant);
   const { channelRecoverySource, scopes } = admitted.authority;
   if (
-    (!channelRecoverySource || grant === "operator.write") &&
+    (!channelRecoverySource || grant === "operator.write" || grant === "operator.cron") &&
     !operatorScopeSatisfied(
       admitted.authority.participationCeiling && grant === "operator.sessions.write"
         ? "operator.sessions.read"

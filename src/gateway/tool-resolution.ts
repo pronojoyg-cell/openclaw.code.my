@@ -85,6 +85,7 @@ import {
   resolveGatewayRequesterToolPolicies,
   resolveGatewaySenderAuthority,
 } from "./tool-resolution-authority.js";
+import { filterPersonalReminderOwnerDeny } from "./tool-resolution.personal-reminder.js";
 
 type GatewayScopedToolSurface = "http" | "loopback";
 
@@ -196,6 +197,11 @@ export async function resolveGatewayScopedTools(
   const effectiveToolPolicy = resolveConfiguredToolPolicy(params.cfg);
   const policyAgentId = effectiveToolPolicy.agentId ?? runtimePolicyAgentId;
   const senderId = params.channelContext?.sender?.id;
+  const personalChild =
+    surface === "loopback" &&
+    params.personalReminder &&
+    params.admittedRunContext &&
+    params.isGrantCurrent;
   const requesterPolicies = await resolveGatewayRequesterToolPolicies(params, {
     runtimePolicySessionKey,
     policyAgentId,
@@ -203,8 +209,9 @@ export async function resolveGatewayScopedTools(
     embeddedRunPolicy:
       nodeExecSurface || (surface === "loopback" && params.nodeExecAllowed === true),
     accountId: gatewayCaller.accountId,
+    livePersonalReminder: Boolean(personalChild),
   });
-  const { groupPolicy, senderPolicy, subagentPolicy, inheritedToolPolicy } = requesterPolicies;
+  const { groupPolicy, senderPolicy, inheritedToolPolicy, subagentPolicy } = requesterPolicies;
   const completionHandoff =
     stableSessionSurface && requesterPolicies.requesterPolicySource === "completion-handoff";
   // The Gateway runs these tools, so it enforces the session's permission mode for every caller,
@@ -249,7 +256,10 @@ export async function resolveGatewayScopedTools(
     params.admittedRunContext &&
     getAdmittedRunDelegatedAuthority(params.admittedRunContext);
   const ownerOnlyGatewayDeny = [
-    ...scheduledTools.ownerOnlyDeny(senderIsOwner, sessionPortalTarget !== undefined),
+    ...filterPersonalReminderOwnerDeny(
+      scheduledTools.ownerOnlyDeny(senderIsOwner, sessionPortalTarget !== undefined),
+      Boolean(personalChild),
+    ),
     ...resolveOperatorScopedToolDenylist(senderIsOwner, sessionControlAuthority),
     // Attach grants also use loopback; session binding is not run authority.
     ...(senderIsOwner !== true &&
@@ -490,6 +500,10 @@ export async function resolveGatewayScopedTools(
     pluginToolDenylist: catalogDenylist,
     cronCreatorToolAllowlist,
     cronCreatorToolAllowlistCaptureRef,
+    personalReminder:
+      surface === "loopback" && params.admittedRunContext && params.isGrantCurrent
+        ? params.personalReminder
+        : undefined,
     inheritedToolAllowlist,
     inheritedToolDenylist,
     inheritedToolPolicySource: requesterPolicies.inheritedToolPolicySource,

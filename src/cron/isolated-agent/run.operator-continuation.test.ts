@@ -302,8 +302,12 @@ it.each([
   }
   let creation: Promise<unknown> | undefined;
   let releaseAccessPolicy: (() => void) | undefined;
+  let managerAttempts = 0;
+  let ownerUpdateIntercepted = false;
   const managerUpdate = async (patch: Record<string, unknown>) => {
+    managerAttempts++;
     const stored = expectDefined((await fixture.read())[0], "manager target");
+    const originalSource = structuredClone(expectDefined(stored.operatorSource, "original source"));
     const respond = vi.fn();
     await expectDefined(
       cronHandlers["cron.update"],
@@ -316,7 +320,21 @@ it.each([
       isWebchatConnect: () => false,
       respond,
     });
-    expect(respond.mock.calls[0]?.[0]).toBe(true);
+    expect(respond).toHaveBeenCalledOnce();
+    expect(respond).toHaveBeenCalledWith(
+      false,
+      undefined,
+      expect.objectContaining({
+        code: "INVALID_REQUEST",
+        message: expect.stringMatching(/authenticated (source|requester authority)/i),
+      }),
+    );
+    const unchanged = expectDefined((await fixture.read())[0], "job after denied manager edit");
+    expect(unchanged.name).toBe(stored.name);
+    expect(unchanged.payload).toEqual(stored.payload);
+    expect(unchanged.operatorSource).toEqual(originalSource);
+    expect(unchanged.scheduledToolPolicy).toEqual(stored.scheduledToolPolicy);
+    expect(unchanged.toolsAllowProvenance).toEqual(stored.toolsAllowProvenance);
   };
   try {
     const createRun = () =>
@@ -566,10 +584,12 @@ it.each([
           ? "Land the refreshed reviewed PR"
           : recurring
             ? "CI passed"
-            : managerRename
-              ? "Manager-authored instructions"
-              : "Manager replacement payload",
+            : "Inspect and land the reviewed PR",
       );
+      if (managerRename || captureRace) {
+        expect(params.prompt).not.toContain("Manager-authored instructions");
+        expect(params.prompt).not.toContain("Manager replacement payload");
+      }
     }
     const admitted = await expectDefined(params.preparedRunAdmission, "scheduled admission").admit(
       "gateway",
@@ -633,6 +653,12 @@ it.each([
         }
         const scheduledOperator = readAdmittedRunOperatorAuthority(admitted);
         admittedOperator = scheduledOperator !== undefined;
+        if (managerRename || captureRace) {
+          expect(scheduledOperator?.profileId).toBe(profile.id);
+          expect(scheduledOperator?.scopes).toEqual(
+            expectDefined(original, "original authority").authority.scopes,
+          );
+        }
         if (scopedOperator) {
           expect(scheduledOperator?.scopes).toEqual(client.connect.scopes);
         }
@@ -739,6 +765,7 @@ it.each([
         } else if (captureRace) {
           const update = execution.updateWithPrecondition.bind(execution);
           vi.spyOn(execution, "updateWithPrecondition").mockImplementationOnce(async (...args) => {
+            ownerUpdateIntercepted = true;
             await managerUpdate({
               payload: { kind: "agentTurn", message: "Manager replacement payload" },
             });
@@ -748,6 +775,23 @@ it.each([
         updateCreator.resolve();
         await Promise.race([creatorUpdated.promise, expectDefined(creation, "creator turn")]);
         expect(entered).toBe(0);
+        if (managerRename || captureRace) {
+          expect(managerAttempts).toBe(1);
+          if (captureRace) {
+            expect(ownerUpdateIntercepted).toBe(true);
+          }
+          const preserved = expectDefined((await fixture.read())[0], "queued original job");
+          expect(preserved.name).toBe(job.name);
+          expect(preserved.payload).toEqual(job.payload);
+          expect(preserved.operatorSource).toEqual(job.operatorSource);
+          expect(preserved.scheduledToolPolicy).toEqual(job.scheduledToolPolicy);
+          expect(preserved.toolsAllowProvenance).toEqual(job.toolsAllowProvenance);
+          if (captureRace) {
+            expect(preserved.description).toBe("Owner metadata refresh");
+          }
+          expect(execution.getJob(job.id)?.state.queuedAtMs).toEqual(expect.any(Number));
+          expect(execution.getJob(job.id)?.state.runningReceiptId).toBeUndefined();
+        }
         releaseCreator.resolve();
         await creation;
         original?.release();
@@ -815,15 +859,16 @@ it.each([
       return;
     }
     if (managerRename || captureRace) {
-      expect(admittedOperator).toBe(false);
-      expect((await fixture.read())[0]?.operatorSource).toBeUndefined();
+      expect(admittedOperator).toBe(true);
+      expect(modelAdmissions).toBe(1);
+      expect((await fixture.read())[0]?.operatorSource).toEqual(job.operatorSource);
+      expect(finishedEvent, finishedEvent?.error).toMatchObject({
+        status: "ok",
+        completionStatus: "succeeded",
+        summary: "Continuation complete",
+      });
     }
-    if (
-      scenario === "legacy attribution" ||
-      scenario === "foreign target" ||
-      managerRename ||
-      captureRace
-    ) {
+    if (scenario === "legacy attribution" || scenario === "foreign target") {
       expect(state.lastRunStatus).toBe("error");
       expect(state.lastError).toContain("original Gateway access wasn’t saved");
       expect(modelAdmissions).toBe(0);
@@ -904,6 +949,8 @@ it.each([
         scenario === "session edited" ||
         scenario === "session replaced" ||
         ownerEdit ||
+        managerRename ||
+        captureRace ||
         recurring
       ) {
         expect(rejected).toBeUndefined();
@@ -957,6 +1004,8 @@ it.each([
       !roleDefinitionEdited &&
       scenario !== "session replaced" &&
       !ownerEdit &&
+      !managerRename &&
+      !captureRace &&
       !recurring &&
       scenario !== "role revoked during merge"
     ) {
@@ -979,6 +1028,9 @@ it.each([
         await execution.waitForIdle();
         const invalid = structuredClone(valid);
         const source = expectDefined(invalid.operatorSource, "stored operator source");
+        if (source.source.kind === "channel") {
+          throw new Error("Expected the fixture Gateway source");
+        }
         if (failure === "definition") {
           source.executionRevision = "invalid-definition";
         } else if (failure === "decode") {

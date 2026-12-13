@@ -67,6 +67,10 @@ import {
 import { hasInboundAudio } from "./inbound-media.js";
 import { normalizeMessageTimestampMs } from "./message-timestamp.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
+import {
+  createChannelReminderAuthorityFactory,
+  resolvePersonalReminderOrigin,
+} from "./personal-reminder-origin.js";
 import { bindQueuedGroupHistory } from "./queue/types.js";
 import { replyCallbackCustody } from "./reply-callback-custody.js";
 import { readReplySourceInput } from "./reply-source-binding.js";
@@ -404,13 +408,50 @@ export async function executePreparedReplyRun(
   });
   const channelOwnerAuthority = getCommandOwnerAuthority(ctx);
   const { senderIsOwner } = command;
+  const personalOperator = opts?.operatorAuthority;
+  const personalRequester = getRequesterProfile(ctx);
+  const personalReminder = resolvePersonalReminderOrigin({
+    eligible: freshChannelCronAuthorityTurn && !command.senderIsOwner,
+    messageProvider,
+    operator: personalOperator,
+    requesterProfileId: personalRequester?.id,
+    sessionKey,
+    sessionId: preparedSessionState.sessionId,
+    lifecycleRevision: preparedSessionState.sessionEntry?.lifecycleRevision,
+    replyRoute,
+    originatingThreadId,
+  });
   const authorityRunId =
-    freshChannelCronAuthorityTurn && (command.senderIsOwner || personalProfileId)
+    freshChannelCronAuthorityTurn &&
+    (command.senderIsOwner || personalProfileId || personalReminder)
       ? (opts?.runId ?? crypto.randomUUID())
       : undefined;
   const inheritedCronCreatorAuthorityCapability = opts?.cronCreatorAuthorityCapability;
+  const reminderFactory = personalReminder
+    ? createChannelReminderAuthorityFactory({
+        inherited: Boolean(inheritedCronCreatorAuthorityCapability),
+        fresh: freshChannelCronAuthorityTurn,
+        messageProvider,
+        senderId: sessionCtx.SenderId,
+        accountId: replyRoute.accountId,
+        cronOwner: {
+          channel: messageProvider,
+          accountId: replyRoute.accountId,
+          senderId: normalizeOptionalString(command.senderId),
+        },
+        isCurrentChannelOwner: () => channelOwnerAuthority?.isCurrent() ?? false,
+        isCurrentPersonalRequester:
+          personalRequester && personalRequester.operatorAuthority === personalOperator
+            ? personalRequester.operatorIsCurrent
+            : undefined,
+        personalReminder,
+        personalProfileId,
+        operator: personalOperator,
+      })
+    : undefined;
   const createChannelCronAuthority =
-    !inheritedCronCreatorAuthorityCapability && freshChannelCronAuthorityTurn && messageProvider
+    reminderFactory ??
+    (!inheritedCronCreatorAuthorityCapability && freshChannelCronAuthorityTurn && messageProvider
       ? createReplyCronAuthorityFactory(sessionCtx, {
           personalProfileId,
           creationSession: preparedSessionState.sessionEntry,
@@ -418,7 +459,7 @@ export async function executePreparedReplyRun(
           senderId: sessionCtx.SenderId,
           accountId: ctx.AccountId ?? sessionCtx.AccountId,
         })
-      : undefined;
+      : undefined);
   if (authorityRunId && !inheritedCronCreatorAuthorityCapability && !createChannelCronAuthority) {
     logReplyCronOwnerWithoutAuthority(sessionCtx, {
       channel: messageProvider,

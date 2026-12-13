@@ -54,6 +54,8 @@ export type CronToolOptions = {
   getToolResultMaxBytes?: () => number | Promise<number>;
   /** A model-facing chat add must identify its slot before the scheduler can mutate. */
   requireCreationPlan?: boolean;
+  /** Host-admitted restricted reminder surface. */
+  personalReminder?: import("../../gateway/cron-creator-authority-grant.js").PersonalReminderOrigin;
   agentSessionKey?: string;
   agentId?: string;
   /** Authenticated source account; authority must not be inferred from delivery. */

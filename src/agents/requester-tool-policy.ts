@@ -33,6 +33,7 @@ import { resolveRequesterStoreKey } from "./subagents/announce/subagent-requeste
 import {
   isSubagentEnvelopeSession,
   resolvePersistedSubagentToolPolicyEnvelope,
+  resolveSessionCapabilityEntry,
   resolveSubagentCapabilityStore,
   type PreparedSessionCapabilityEntry,
   type SessionCapabilityStore,
@@ -88,6 +89,8 @@ export function isInternalOwnerRequester(params: {
 
 type RequesterToolPolicyParams = {
   runId?: string;
+  /** Trusted, live loopback reminder admission; never derived from stored discovery. */
+  livePersonalReminder?: boolean;
   requesterOrigin?: RequesterOrigin;
   conversationId?: string | null;
   chatType?: string;
@@ -404,7 +407,16 @@ export function resolveRequesterToolPolicies(
     })
       ? resolveSubagentToolPolicyForSession(params.config, subagentSessionKey, {
           store: subagentStore,
-          personalAutomations: Boolean(readPersonalCronGrant(params.runId)),
+          // The persisted fact controls discovery only. Tool execution still
+          // requires the current run's live authority and its execution gate.
+          personalAutomations:
+            params.livePersonalReminder === true ||
+            Boolean(readPersonalCronGrant(params.runId)) ||
+            resolveSessionCapabilityEntry({
+              sessionKey: subagentSessionKey,
+              cfg: params.config,
+              store: subagentStore,
+            })?.personalReminderSurface === true,
         })
       : undefined;
   // Preserved origin supplies requester facts for a new admission without
