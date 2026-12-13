@@ -59,6 +59,7 @@ import { applyEmbeddedToolGrant } from "../embedded-agent-runner/run/attempt-too
 import { readMcpConnectAction, type McpConnectAction } from "../mcp-connect-action.js";
 import { intersectRuntimeToolGrants } from "../tool-policy-match.js";
 import { copyToolGrant, isToolExecutionAllowed } from "../tool-policy-shared.js";
+import { isReplaySafeToolCall } from "../tool-mutation.js";
 import { normalizeToolPolicyName } from "../tool-policy.js";
 import { prepareAgentToolSurfacePresentation } from "../tool-surface-model-plan.js";
 import { isAutomationsToolName } from "../tools/automations-tool-name.js";
@@ -92,6 +93,8 @@ type HarnessToolLoopbackFacts = AgentHarnessMessagingDeliveryFacts &
     toolCallCount: number;
     acceptedSessionSpawns: AcceptedSessionSpawn[];
     successfulCronAdds: number;
+    /** A tool call that was not blocked and is not proven replay-safe. */
+    hadPotentialSideEffects?: true;
     sourceReplyDelivered?: true;
     didDeliverSourceReplyViaMessageTool?: true;
   };
@@ -417,6 +420,9 @@ export async function openHarnessToolLoopback(params: {
           resultContentSource,
           toolCallOrdinal: attempt.allocateToolOutcomeOrdinal?.(),
         });
+        if (call.outcome !== "blocked" && !isReplaySafeToolCall(toolName, args)) {
+          facts.hadPotentialSideEffects = true;
+        }
         facts.latestMcpConnectAction = readMcpConnectAction(result) ?? facts.latestMcpConnectAction;
         if (isMessagingToolDeliveryAction(toolName, args)) {
           const final = recordMessagingResult(
@@ -484,8 +490,11 @@ export async function openHarnessToolLoopback(params: {
             const idle = await waitForMcpLoopbackToolCallCaptureIdle(captureKey, {
               timeoutMs: CLI_MCP_DELIVERY_DRAIN_GRACE_MS,
             });
-            if (!idle && possibleSends > 0) {
-              facts.didSendViaMessagingTool = true;
+            if (!idle) {
+              facts.hadPotentialSideEffects = true;
+              if (possibleSends > 0) {
+                facts.didSendViaMessagingTool = true;
+              }
             }
           } finally {
             try {
