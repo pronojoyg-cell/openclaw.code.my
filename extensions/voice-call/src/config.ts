@@ -193,6 +193,19 @@ const VoiceCallRealtimeConsultThinkingLevelSchema = z.enum([
   "ultra",
 ]);
 
+const ProcessingAudioConfigSchema = z
+  .object({
+    /** Play a looping indicator to the caller while the agent is processing. */
+    enabled: z.boolean().default(false),
+    /**
+     * Base64-encoded 8 kHz mu-law loop to play while processing. When enabled
+     * without an asset the feature is a no-op and a warning is logged.
+     */
+    asset: z.string().min(1).optional(),
+  })
+  .strict();
+export type ProcessingAudioConfig = z.infer<typeof ProcessingAudioConfigSchema>;
+
 const VoiceCallRealtimeConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -202,6 +215,8 @@ const VoiceCallRealtimeConfigSchema = z
     streamPath: z.string().min(1).optional(),
     /** End an active realtime call after this much speech inactivity. */
     idleHangupMs: z.number().int().positive().optional(),
+    /** Loop a short tone to the caller while the agent is processing a turn. */
+    processingAudio: ProcessingAudioConfigSchema.default(ProcessingAudioConfigSchema.parse({})),
     /** System instructions passed to the realtime provider. */
     instructions: z.string().default(DEFAULT_VOICE_CALL_REALTIME_INSTRUCTIONS),
     /** Tool policy for the shared OpenClaw agent consult tool. */

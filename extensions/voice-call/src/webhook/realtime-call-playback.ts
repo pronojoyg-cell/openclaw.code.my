@@ -6,6 +6,7 @@ import {
 } from "openclaw/plugin-sdk/realtime-voice";
 import { WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
 import type { CallRecord } from "../types.js";
+import { createProcessingAudioController } from "./processing-audio.js";
 import { RealtimeAudioPacer } from "./realtime-audio-pacer.js";
 import {
   createOutboundGreetingController,
@@ -32,6 +33,7 @@ export function createRealtimeCallPlayback(params: {
   getSession: () => RealtimeVoiceBridgeSession | undefined;
   isClosed: () => boolean;
   closeForInactivity: () => void;
+  processingAudio?: { loop?: Buffer };
 }) {
   const { ws, callRecord, callSid, adapter, harness, initialGreetingInstructions } = params;
   const callId = callRecord.callId;
@@ -149,6 +151,11 @@ export function createRealtimeCallPlayback(params: {
       },
     };
   })();
+  const processingAudio = createProcessingAudioController({
+    sendFrame: (frame) => audioPacer.sendAudio(frame, { nonSpeech: true }),
+    clear: () => audioPacer.clearAudio(),
+    loop: params.processingAudio?.loop ?? Buffer.alloc(0),
+  });
   const audioController = createRealtimeCallAudioController({
     audioPacer,
     callId,
@@ -156,7 +163,10 @@ export function createRealtimeCallPlayback(params: {
     isOpen: () => !params.isClosed() && ws.readyState === WebSocket.OPEN,
     isBlocked: () => outboundGreeting.isBlocked() && !hostSpeech.isActive(),
     isOpening: () => Boolean(initialGreetingInstructions) && !outboundGreeting.isBlocked(),
-    onAudibleOutput: outboundGreeting.claim,
+    onAudibleOutput: () => {
+      outboundGreeting.claim();
+      processingAudio.stop();
+    },
     pendingMarkAcks,
     providerCallId: callSid,
   });
@@ -193,5 +203,6 @@ export function createRealtimeCallPlayback(params: {
     audioController,
     activity,
     hostSpeech,
+    processingAudio,
   };
 }
