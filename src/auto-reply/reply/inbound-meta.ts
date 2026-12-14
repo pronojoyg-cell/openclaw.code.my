@@ -23,7 +23,10 @@ import {
 import { resolvePromptHistoryLimit } from "./history-limit.js";
 import { CURRENT_MESSAGE_MARKER } from "./history.js";
 import { markInboundContextLabel } from "./inbound-context-marker.js";
-import { formatTelegramCurrentMessageContext } from "./inbound-meta.current-message.js";
+import {
+  formatTelegramCurrentMessageContext,
+  isTelegramInboundContext,
+} from "./inbound-meta.current-message.js";
 import {
   MAX_UNTRUSTED_TRANSCRIPT_FIELD_CHARS,
   normalizePromptMetadataString,
@@ -487,7 +490,7 @@ export function buildInboundUserContext(
     appendJsonContext("Reply target of current user message:", {
       message_id: replyToId,
       sender_label: replyToSender,
-      is_quote: ctx.ReplyToIsQuote === true ? true : undefined,
+      is_quote: ctx.ReplyToIsQuote === true && !isTelegramInboundContext(ctx) ? true : undefined,
       body: replyToBody || undefined,
     });
   }

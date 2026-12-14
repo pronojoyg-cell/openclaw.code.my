@@ -107,6 +107,7 @@ import {
 } from "./source-reply-delivery-runtime.js";
 import { buildChannelSourceTurnId } from "./source-turn-id.js";
 import { withReplySystemEventContext } from "./system-event-session-key.js";
+import { telegramPartialQuote } from "./telegram-quote.test-support.js";
 
 const mockInboundUserContext = createInboundUserContextMock(buildInboundUserContext);
 
@@ -1686,6 +1687,27 @@ describe("runPreparedReply media-only handling", () => {
       previousRun.complete();
     }
   });
+  it.each([false, true])("records the Telegram reply preview (partial: %s)", async (partial) => {
+    await runPrepared(
+      turn("Why did that change?", {
+        ...telegramPartialQuote,
+        ...(!partial && {
+          ReplyToIsQuote: false,
+          ReplyToQuoteText: undefined,
+          ReplyToBody: "Traffic rose to 8%",
+        }),
+      }),
+    );
+    const record = requireRunReplyAgentCall(-1).followupRun.userTurnTranscriptRecorder?.message;
+    expect(record?.["__openclaw"]?.transport).toMatchObject({ replyToId: "202" });
+    expect(record?.["__openclaw"]?.replyToId).toBeUndefined();
+    expect(record?.["__openclaw"]?.replyToPreview).toEqual({
+      text: partial ? "rose to 8%" : "Traffic rose to 8%",
+      senderLabel: "Riley",
+      ...(partial ? { isQuote: true } : {}),
+    });
+  });
+
   it("runs bare mention replies when the reply target is the current-turn context", async () => {
     mockInboundUserContext(
       jsonContext("Reply target of current user message:", {

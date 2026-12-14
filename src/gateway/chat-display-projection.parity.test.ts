@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
+import legacyReply from "../../test/fixtures/legacy-telegram-reply.json" with { type: "json" };
+import quotedRow from "../../test/fixtures/telegram-quote-v2026.12.10.json" with { type: "json" };
 import { HEARTBEAT_PROMPT } from "../auto-reply/heartbeat.js";
+import { isIndexedSessionEntry } from "../config/sessions/session-entry-codec.js";
 import { projectChatDisplayMessagesWithState } from "./chat-display-projection.js";
 import { projectSessionMessagePayload } from "./session-transcript-message.js";
 
@@ -84,3 +87,42 @@ it("shows the same rows live, in deltas, and in history for one transcript", () 
   expect(live.toSpliced(4, 1)).toEqual(history.toSpliced(4, 1));
   expect(live[4]).toEqual({ ...history[4], [META]: { id: "m8", seq: 8 } });
 });
+
+it("keeps an exact selected Telegram preview in history, delta and live session messages", () => {
+  expect(isIndexedSessionEntry(quotedRow)).toBe(true);
+  expect(
+    isIndexedSessionEntry({ ...quotedRow, message: { ...quotedRow.message, content: {} } }),
+  ).toBe(false);
+  const savedMeta = quotedRow.message["__openclaw"];
+  const message = {
+    ...quotedRow.message,
+    [META]: { ...meta(2)[META], ...savedMeta, upstreamUserText: "omit" },
+  };
+  const [history] = projectChatDisplayMessagesWithState([message], { activity: false }).messages;
+  expect(history?.[META]).toEqual({ ...meta(2)[META], ...savedMeta });
+  for (const historyDelta of [true, false]) {
+    expect(
+      projectSessionMessagePayload({
+        message,
+        sessionKey: "agent:main:main",
+        messageId: "m2",
+        messageSeq: 2,
+        historyDelta,
+      }).payload?.message,
+    ).toEqual(history);
+  }
+});
+
+it.each([true, false])(
+  "loads a legacy saved reply without isQuote (Telegram transport: %s)",
+  (withTransport) => {
+    const { transport, ...metadata } = legacyReply.message["__openclaw"];
+    const message = {
+      ...legacyReply.message,
+      __openclaw: { ...metadata, ...(withTransport ? { transport } : {}) },
+    };
+    expect(isIndexedSessionEntry({ ...legacyReply, message })).toBe(true);
+    const [loaded] = projectChatDisplayMessagesWithState([message], { activity: false }).messages;
+    expect(loaded?.[META]).toEqual(message["__openclaw"]);
+  },
+);

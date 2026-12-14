@@ -477,7 +477,7 @@ export type NormalizedMessage = {
   suggestedBy?: SenderIdentity;
   sourceClients?: MessageClientSource[];
   audioAsVoice?: boolean;
-  replyPreview?: { text: string; senderLabel?: string | null };
+  replyPreview?: { text: string; senderLabel?: string | null; isQuote?: true };
   replyTarget?:
     | {
         kind: "current";

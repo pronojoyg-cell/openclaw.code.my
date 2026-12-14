@@ -16,6 +16,7 @@ import {
   refreshActiveGoalContext,
 } from "./inbound-meta.js";
 import { prepareReplyConversation } from "./prompt-session-context.js";
+import { telegramPartialQuote } from "./telegram-quote.test-support.js";
 
 const EMPTY_CFG = {} as OpenClawConfig;
 
@@ -323,6 +324,52 @@ describe("buildInboundUserContext", () => {
     expect(buildInboundUserContext({} as TemplateContext).text).not.toContain(
       "Reply target of current user message",
     );
+  });
+
+  it("renders a non-Telegram quoted reply chain without a duplicate reply target", () => {
+    const text = buildInboundUserContext({
+      Provider: "signal",
+      ReplyToIsQuote: true,
+      ReplyToBody: "Report",
+      ReplyChain: [{ body: "Report", sender: "Morgan", messageId: "101", isQuote: true }],
+    }).text;
+    expect(text).toContain("Reply chain of current user message");
+    expect(text).not.toContain("Reply target of current user message:");
+  });
+
+  it("does not mark an ID-only Telegram reply as a selected excerpt", () => {
+    const text = buildInboundUserContext({
+      Provider: "telegram",
+      ReplyToIsQuote: true,
+      ReplyToId: "101",
+    }).text;
+    expect(parseReplyPayload(text)).toEqual({ message_id: "101" });
+  });
+
+  it("keeps the Telegram selection in the native prompt and its separate carrier", async () => {
+    const body = "Why did that change?";
+    const ctx = finalizeInboundContext({ ...telegramPartialQuote, Body: body });
+    const prepared = await prepareReplyRunContext(
+      baseParams({ ctx, sessionCtx: ctx, isNewSession: false }),
+    );
+    if (prepared.kind !== "ready") {
+      throw new Error("Expected prepared reply context");
+    }
+    const envelope = prepared.buildPromptBodies({ prefixedBody: prepared.prefixedBodyBase });
+    const context = envelope.currentInboundContext;
+    const prompt = buildCurrentInboundPrompt({ context, prompt: envelope.prefixedCommandBody });
+    for (const projection of [
+      prompt,
+      context?.fragments?.find((f) => f.kind === "conversation-data")?.text,
+    ]) {
+      expect(projection).not.toContain("Reply target of current user message:");
+      expect(projection?.match(/\[Quoted excerpt:/g)).toHaveLength(1);
+      expect(projection).toContain('"text":"rose to 8%"');
+      expect(projection).toContain('"sender_label":"Riley"');
+      expect(projection).toContain('"message_id":"202"');
+      expect(projection).toContain(body);
+    }
+    expect(envelope.transcriptCommandBody).toBe(body);
   });
 
   it("keeps Telegram current-message quote even when context already includes the target", () => {
