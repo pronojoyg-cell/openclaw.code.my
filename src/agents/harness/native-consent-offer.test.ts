@@ -41,17 +41,19 @@ vi.mock("../../config/runtime-snapshot.js", () => ({
 const { offerNativeRuntimeConsent } = await import("./native-consent-offer.js");
 
 const offer = (sessionId: string) =>
-  offerNativeRuntimeConsent({
-    config: { agents: { entries: { main: { name: "Main" } } } },
-    harness: { id: "acp-antigravity", label: "Google Antigravity" },
-    ownerPluginId: "acpx",
-    agentId: "main",
-    sessionId,
-    sessionKey: `agent:main:dashboard:${sessionId}`,
-    admittedRunContext: {} as AdmittedRunContext,
-    turnSource: { channel: "telegram" },
-    assertActive: () => {},
-  });
+  offerNativeRuntimeConsent(
+    {
+      config: { agents: { entries: { main: { name: "Main" } } } },
+      agentId: "main",
+      sessionId,
+      sessionKey: `agent:main:dashboard:${sessionId}`,
+      admittedRunContext: {} as AdmittedRunContext,
+      messageChannel: "telegram",
+    },
+    { id: "acp-antigravity", label: "Google Antigravity" },
+    "acpx",
+    () => {},
+  );
 
 beforeEach(() => {
   broker.requestApproval.mockReset().mockResolvedValue({ id: "approval-1" });

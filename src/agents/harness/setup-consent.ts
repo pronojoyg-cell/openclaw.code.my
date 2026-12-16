@@ -11,7 +11,7 @@ export function nativeRuntimeConsentTitle(label: string): string {
 }
 
 export function nativeRuntimeConsentDescription(label: string, agentName: string): string {
-  return `${label} will run on the Gateway host under its own permissions. OpenClaw’s optional native tool and sandbox restrictions, including workspace-only restrictions, will not be enforced for this harness. OpenClaw-hosted tools keep their own policy checks.\n\nRemember this choice for ${agentName}. New chats using ${label} will use Full access with sandbox off, and your scheduled automations on ${agentName} can use it unless they limit their tools.`;
+  return `${label} will run on the Gateway host under its own permissions. Remember this choice for ${agentName} on unrestricted turns from a live owner. This does not change chat permissions, turn off a sandbox, or override tool and approval policies.`;
 }
 
 export async function requestNativeRuntimeConsent(params: {

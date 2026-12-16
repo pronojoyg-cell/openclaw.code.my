@@ -99,7 +99,7 @@ describe("recursive spawn production boundary", () => {
     ["owner", "456", true],
     ["guest", "789", false],
   ] as const)(
-    "fences remembered native consent for a child spawned by a channel %s",
+    "withholds remembered consent from a hidden child spawned by a channel %s",
     async (_sender, senderId, owner) => {
       const runtimeConfig = boundSpawnFixture.config();
       await boundSpawnFixture.configure(
@@ -146,7 +146,7 @@ describe("recursive spawn production boundary", () => {
       try {
         const result = await createBoundSpawnInvocation(
           bound,
-          { context: "isolated" },
+          { context: "isolated", visible: false },
           undefined,
           true,
         )();
@@ -154,7 +154,7 @@ describe("recursive spawn production boundary", () => {
         childRunId = details.runId;
         await waitForEmbeddedRun(bound, details.runId, modelRun.started);
         expect(runEmbeddedAgent.mock.calls[0]?.[0]).toMatchObject({ senderIsOwner: owner });
-        expect(consented).toBe(owner);
+        expect(consented).toBe(false);
       } catch (error) {
         failures.push(error);
       } finally {

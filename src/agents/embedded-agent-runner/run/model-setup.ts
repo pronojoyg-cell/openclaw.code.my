@@ -31,6 +31,7 @@ import { AgentHarnessPreflightError } from "../../harness/errors.js";
 import {
   assertAgentHarnessExecutionEnvironment,
   describeAgentHarnessToolPolicyBlock,
+  nativeHarnessPolicyRoute,
   prepareAgentHarnessNativeToolPolicies,
 } from "../../harness/execution-environment.js";
 import { getRegisteredAgentHarness } from "../../harness/registry.js";
@@ -348,11 +349,21 @@ export async function resolveEmbeddedRunModelSetup(params: {
           agentHarnessId: runParams.agentHarnessId,
           agentHarnessRuntimeOverride: runParams.agentHarnessRuntimeOverride,
         });
-  const nativePermissions = await assertAgentHarnessExecutionEnvironment(agentHarness, runParams);
-  if (agentHarness.executionEnvironment === "host-only" && !nativePermissions.consented) {
+  const policyRoute = nativeHarnessPolicyRoute(
+    { agentId: runParams.agentId, provider, modelId },
+    runParams.config,
+    nativeSessionRuntime?.auth === "native" ? (nativeSessionRuntime.modelRef ?? null) : undefined,
+  );
+  const { consented } = await assertAgentHarnessExecutionEnvironment(
+    agentHarness,
+    runParams,
+    policyRoute,
+  );
+  if (agentHarness.executionEnvironment === "host-only" && !consented) {
     const toolPolicies = await prepareAgentHarnessNativeToolPolicies(
-      { ...runParams, provider, modelId },
+      runParams,
       agentHarness,
+      policyRoute,
     );
     assertPluginHarnessConversationToolPolicySupport(
       agentHarness,

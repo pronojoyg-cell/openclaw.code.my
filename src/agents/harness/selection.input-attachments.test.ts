@@ -3,12 +3,16 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
 import { createTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { resolveInboundReplyToolAuthorityOverlay } from "../../auto-reply/reply/reply-tool-authority-inbound.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import {
   clearRuntimeConfigSnapshot,
   setRuntimeConfigSnapshot,
 } from "../../config/runtime-snapshot.js";
-import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
+import {
+  loadExactSessionEntryFromStoreReadOnly,
+  replaceSessionEntry,
+} from "../../config/sessions/session-accessor.js";
 import { registerInternalHook, unregisterInternalHook } from "../../hooks/internal-hooks.js";
 import { resetAgentRunRegistryForTest } from "../../infra/agent-run-registry.js";
 import * as fsSafe from "../../infra/fs-safe.js";
@@ -39,7 +43,11 @@ import * as builtinOpenClaw from "./builtin-openclaw.js";
 import { runAgentHarnessBeforeMessageWriteHook } from "./hook-helpers.js";
 import { createAgentHarnessHostCapabilities } from "./host-capability.js";
 import * as harnessLifecycle from "./lifecycle.js";
-import { clearAgentHarnesses, registerAgentHarness } from "./registry.js";
+import {
+  clearAgentHarnesses,
+  getRegisteredAgentHarness,
+  registerAgentHarness,
+} from "./registry.js";
 import { runAgentHarnessAttempt } from "./selection.js";
 import { createHarnessAttemptParams } from "./selection.test-support.js";
 import type { AgentHarness } from "./types.js";
@@ -76,12 +84,18 @@ afterEach(async () => {
   trajectoryTempDirs.cleanup();
   clearRuntimeConfigSnapshot();
 });
-async function prepareRememberedOwnerConsent() {
+async function prepareRememberedOwnerConsent(
+  exec?: NonNullable<OpenClawConfig["tools"]>["exec"],
+  auditedDenies?: string[],
+) {
   const storePath = path.join(trajectoryTempDirs.make("harness-native-consent-"), "sessions.json");
   const config: OpenClawConfig = {
     session: { store: storePath },
     agents: { entries: { main: { nativeRuntimeConsent: ["codex"] } } },
-    tools: { fs: { workspaceOnly: true } },
+    tools: {
+      exec,
+      deny: auditedDenies ? ["canvas"] : undefined,
+    },
   };
   const attempt = createAttemptParams(config);
   attempt.agentId = "main";
@@ -95,13 +109,24 @@ async function prepareRememberedOwnerConsent() {
     makeEmbeddedRunnerAttempt({ agentHarnessId: "codex" }),
   );
   const supports = () => ({ supported: true, priority: 100 });
-  const harness = { id: "codex", label: "Codex", executionEnvironment: "host-only" as const };
+  const harness = {
+    id: "codex",
+    label: "Codex",
+    executionEnvironment: "host-only" as const,
+    ...(auditedDenies
+      ? {
+          conversationToolPolicySupport: "exact" as const,
+          conversationToolPolicySafeDenyTools: auditedDenies,
+        }
+      : {}),
+  };
   registerAgentHarness(
     { ...harness, supports, runAttempt: nativeStart },
     { ownerPluginId: "codex" },
   );
   const revoked = { ...config, agents: { entries: { main: { nativeRuntimeConsent: [] } } } };
   return {
+    storePath,
     revoked,
     attempt,
     nativeStart,
@@ -109,23 +134,286 @@ async function prepareRememberedOwnerConsent() {
   };
 }
 
-it("runs a native harness in full mode under remembered owner consent", async () => {
-  const { attempt, nativeStart } = await prepareRememberedOwnerConsent();
+it("does not derive authority from an unbound native model", async () => {
+  const { attempt, nativeStart } = await prepareRememberedOwnerConsent({ mode: "full" });
+  const { harness } = getRegisteredAgentHarness("codex")!;
+  await runAgentHarnessAttempt(attempt, { harness, auth: "native", assertCurrent: async () => {} });
+  expect(nativeStart).toHaveBeenCalledOnce();
+  const [handoff] = nativeStart.mock.calls[0]!;
+  expect(handoff.preparedWebSearchPolicy).toMatchObject({
+    allowed: false,
+    persistentAllowed: false,
+  });
+  expect(handoff.permissionMode).toBeUndefined();
+});
+it.each(["handoff", "dispatch"] as const)(
+  "checks the prepared persistent search policy at %s",
+  async (phase) => {
+    const { attempt, nativeStart } = await prepareRememberedOwnerConsent({ mode: "full" });
+    attempt.messageProvider = "webchat";
+    const restricted: OpenClawConfig = {
+      ...attempt.config,
+      tools: { ...attempt.config?.tools, toolsBySender: { "*": { deny: ["web_search"] } } },
+    };
+    if (phase === "handoff") {
+      attempt.config = restricted;
+      setRuntimeConfigSnapshot(restricted);
+    }
+    const original = harnessLifecycle.runAgentHarnessLifecycleAttempt;
+    using dispatch = vi
+      .spyOn(harnessLifecycle, "runAgentHarnessLifecycleAttempt")
+      .mockImplementation(async (harness, prepared, execute) => {
+        if (phase === "dispatch") {
+          expect(prepared.permissionMode).toBe("full");
+          setRuntimeConfigSnapshot(restricted);
+        }
+        return original(harness, prepared, execute);
+      });
+    const run = runAgentHarnessAttempt(attempt);
+    if (phase === "dispatch") {
+      await expect(run).rejects.toThrow("revoked before dispatch");
+      expect(nativeStart).not.toHaveBeenCalled();
+    } else {
+      await run;
+      expect(nativeStart).toHaveBeenCalledOnce();
+      const [handoff] = nativeStart.mock.calls[0]!;
+      expect(handoff.pluginHarnessToolPolicyRestricted).toBe(false);
+      expect(handoff.preparedWebSearchPolicy).toMatchObject({
+        allowed: true,
+        persistentAllowed: false,
+      });
+      expect(handoff.permissionMode).toBeUndefined();
+    }
+    expect(dispatch).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  ["auto-promoted modes", "deny", undefined, false, undefined, true],
+  ["old generic Full receipt", "deny", undefined, true, undefined, true],
+  ["grant for another runtime", "deny", "other", false, undefined, true],
+  ["explicit recovery for this runtime", "deny", "codex", true, "full", true],
+  ["unrestricted remembered owner", "full", undefined, false, "full", true],
+  ["exec denial after setup consent is removed", "deny", undefined, false, undefined, false],
+  ["unrestricted stored Full without setup consent", "full", undefined, false, "full", false],
+] as const)(
+  "checks the host-only handoff for %s without rewriting the stored row",
+  async (_label, security, grant, fullReceipt, expectedMode, remembered) => {
+    const { attempt, nativeStart, storePath, revoked } = await prepareRememberedOwnerConsent({
+      security,
+      ask: "off",
+    });
+    if (!remembered) {
+      attempt.config = revoked;
+      setRuntimeConfigSnapshot(revoked);
+    }
+    const scope = { agentId: "main", sessionKey: attempt.sessionKey!, storePath };
+    const saved = {
+      sessionId: attempt.sessionId,
+      updatedAt: 1,
+      permissionMode: "full",
+      sandboxMode: "off",
+      agentRuntimeOverride: "codex",
+      ...(grant ? { nativeRuntimeConsent: grant } : {}),
+      ...(fullReceipt ? { fullAccessConsentSessionId: attempt.sessionId } : {}),
+    } as const;
+    await replaceSessionEntry(scope, saved);
+    const read = () => loadExactSessionEntryFromStoreReadOnly(scope)?.entry;
+    const entry = read();
+    expect(entry).toMatchObject(saved);
+    expect(entry?.nativeRuntimeConsent).toBe(grant);
+    expect(entry?.fullAccessConsentSessionId).toBe(fullReceipt ? attempt.sessionId : undefined);
+    const reply = resolveInboundReplyToolAuthorityOverlay({
+      ctx: { SessionKey: scope.sessionKey },
+      sessionEntry: entry,
+      senderIsOwner: true,
+      disableTools: false,
+    });
+    attempt.permissionMode = reply.permissionMode;
+    await runAgentHarnessAttempt(attempt);
+    expect(read()).toEqual(entry);
+    expect(nativeStart).toHaveBeenCalledOnce();
+    expect(nativeStart.mock.calls[0]![0].permissionMode).toBe(expectedMode);
+  },
+);
+
+it("withholds remembered Full access on a pre-Doctor session with retired exec policy", async () => {
+  const { attempt, nativeStart, storePath } = await prepareRememberedOwnerConsent({
+    security: "full",
+    ask: "off",
+  });
+  const legacy = { execSecurity: "allowlist", execAsk: "always" };
+  const scope = { agentId: "main", sessionKey: attempt.sessionKey!, storePath };
+  await replaceSessionEntry(scope, {
+    sessionId: attempt.sessionId,
+    updatedAt: 2,
+    execHost: "gateway",
+    ...legacy,
+  });
+  const read = () => loadExactSessionEntryFromStoreReadOnly(scope)?.entry;
+  const before = read();
+  expect(before).toMatchObject({ sessionId: attempt.sessionId, ...legacy });
+  expect(before).not.toHaveProperty("permissionMode");
   await runAgentHarnessAttempt(attempt);
-  expect(nativeStart.mock.calls[0]?.[0].permissionMode).toBe("full");
+  expect(read()).toEqual(before);
+  expect(nativeStart).toHaveBeenCalledOnce();
+  expect(nativeStart.mock.calls[0]![0].permissionMode).toBeUndefined();
 });
 
-it("refuses remembered consent revoked after admission before native dispatch", async () => {
+it.each(["exec", "canvas"] as const)(
+  "applies the bound native model's %s denial on the first handoff",
+  async (denied) => {
+    const { attempt, nativeStart } = await prepareRememberedOwnerConsent({ mode: "full" }, [
+      "canvas",
+    ]);
+    const modelRef = { provider: "native-fixture", model: "selected" };
+    expect(attempt.provider).not.toBe(modelRef.provider);
+    attempt.config = {
+      ...attempt.config,
+      tools: {
+        exec: { mode: "full" },
+        byProvider: { "native-fixture/selected": { deny: [denied] } },
+      },
+    };
+    setRuntimeConfigSnapshot(attempt.config);
+    const { harness } = getRegisteredAgentHarness("codex")!;
+    await runAgentHarnessAttempt(attempt, {
+      harness,
+      auth: "native",
+      modelRef,
+      assertCurrent: async () => {},
+    });
+    expect(nativeStart).toHaveBeenCalledOnce();
+    const [handoff] = nativeStart.mock.calls[0]!;
+    expect(handoff.permissionMode).toBeUndefined();
+    expect(handoff.pluginHarnessToolPolicyRestricted).toBe(denied !== "canvas");
+    expect(handoff.pluginHarnessToolPolicySafeDeniedTools).toEqual(
+      denied === "canvas" ? ["canvas"] : undefined,
+    );
+  },
+);
+
+it.each([
+  [{ security: "deny" }, undefined],
+  [{ security: "allowlist" }, undefined],
+  [{ security: "full", ask: "on-miss" }, undefined],
+  [{ mode: "full" }, "full"],
+] as const)("hands off remembered native consent (exec=%j) as %s", async (exec, mode) => {
+  const { attempt, nativeStart } = await prepareRememberedOwnerConsent(exec);
+  await runAgentHarnessAttempt(attempt);
+  expect(nativeStart).toHaveBeenCalledOnce();
+  const [prepared] = nativeStart.mock.calls[0]!;
+  expect(prepared.permissionMode).toBe(mode);
+  expect(prepared.config?.tools?.exec).toEqual(exec);
+});
+
+it.each([false, true])(
+  "keeps audited native denies pinned to the handoff (tighten=%s)",
+  async (tighten) => {
+    const { attempt, nativeStart } = await prepareRememberedOwnerConsent({ mode: "full" }, [
+      "canvas",
+      "image_generate",
+    ]);
+    if (tighten) {
+      attempt.config = { ...attempt.config, tools: { exec: { mode: "full" } } };
+      setRuntimeConfigSnapshot(attempt.config);
+    }
+    const original = harnessLifecycle.runAgentHarnessLifecycleAttempt;
+    using dispatch = vi
+      .spyOn(harnessLifecycle, "runAgentHarnessLifecycleAttempt")
+      .mockImplementation(async (harness, prepared, execute) => {
+        if (tighten) {
+          setRuntimeConfigSnapshot({
+            ...attempt.config,
+            tools: { deny: ["canvas", "image_generate"] },
+          });
+        }
+        return original(harness, prepared, execute);
+      });
+    const run = runAgentHarnessAttempt(attempt);
+    if (tighten) {
+      await expect(run).rejects.toThrow("revoked before dispatch");
+      expect(nativeStart).not.toHaveBeenCalled();
+    } else {
+      await run;
+      expect(nativeStart.mock.calls[0]?.[0]).toMatchObject({
+        pluginHarnessToolPolicySafeDeniedTools: ["canvas"],
+      });
+    }
+    expect(dispatch).toHaveBeenCalledOnce();
+  },
+);
+
+it("does not turn remembered consent into Full access when exec has a policy hook", async () => {
+  const { attempt, nativeStart } = await prepareRememberedOwnerConsent({ mode: "full" });
+  initializeGlobalHookRunner(
+    createMockPluginRegistry([
+      {
+        hookName: "before_tool_call",
+        handler: () => ({ block: true, blockReason: "Exec requires review" }),
+      },
+    ]),
+  );
+  await runAgentHarnessAttempt(attempt);
+  expect(nativeStart).toHaveBeenCalledOnce();
+  expect(nativeStart.mock.calls[0]![0].permissionMode).toBeUndefined();
+});
+
+it.each(["exec denial", "stored node", "inline approval", "prepared ask"] as const)(
+  "rechecks remembered consent after a live change: %s",
+  async (change) => {
+    const { attempt, nativeStart, storePath } = await prepareRememberedOwnerConsent({
+      mode: "full",
+    });
+    const original = harnessLifecycle.runAgentHarnessLifecycleAttempt;
+    using dispatch = vi
+      .spyOn(harnessLifecycle, "runAgentHarnessLifecycleAttempt")
+      .mockImplementation(async (harness, prepared, execute) => {
+        if (change === "prepared ask") {
+          return original(harness, { ...prepared, execOverrides: { ask: "always" } }, execute);
+        }
+        if (change === "stored node") {
+          await replaceSessionEntry(
+            { agentId: "main", sessionKey: attempt.sessionKey!, storePath },
+            { sessionId: attempt.sessionId, updatedAt: 2, execHost: "node", execNode: "test-node" },
+          );
+        } else {
+          setRuntimeConfigSnapshot({
+            ...attempt.config,
+            ...(change === "inline approval"
+              ? { tools: { exec: { mode: "full", strictInlineEval: true } } }
+              : { tools: { exec: { security: "deny" } } }),
+          });
+        }
+        return original(harness, prepared, execute);
+      });
+    const run = runAgentHarnessAttempt(attempt);
+    await expect(run).rejects.toThrow(/revoked before dispatch|remote execution/);
+    expect(nativeStart).not.toHaveBeenCalled();
+    expect(dispatch).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([false, true])("refuses pre-dispatch consent loss (missing config=%s)", async (missing) => {
   const { revoked, attempt, nativeStart } = await prepareRememberedOwnerConsent();
   const original = harnessLifecycle.runAgentHarnessLifecycleAttempt;
   using dispatch = vi
     .spyOn(harnessLifecycle, "runAgentHarnessLifecycleAttempt")
     .mockImplementation(async (harness, prepared, execute) => {
-      setRuntimeConfigSnapshot(revoked);
+      expect(prepared.permissionMode).toBe("full");
+      if (missing) {
+        clearRuntimeConfigSnapshot();
+      } else {
+        setRuntimeConfigSnapshot(revoked);
+      }
       return original(harness, prepared, execute);
     });
 
-  await expect(runAgentHarnessAttempt(attempt)).rejects.toThrow(/workspace-only|revoked/);
+  await expect(runAgentHarnessAttempt(attempt)).rejects.toThrow(
+    missing
+      ? /Runtime config is not prepared/
+      : /^Native runtime consent was revoked before dispatch\./,
+  );
   expect(dispatch).toHaveBeenCalledOnce();
   expect(nativeStart).not.toHaveBeenCalled();
 });

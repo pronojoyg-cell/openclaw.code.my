@@ -9,8 +9,10 @@ import {
 } from "../provider-secret-egress.js";
 import { isRuntimeToolAllowed, isToolAllowedByPolicies } from "../tool-policy-match.js";
 import {
+  describeAgentHarnessToolPolicyBlock,
   isSystemAgentOnlyAllowlist,
-  preparePluginHarnessToolPolicies,
+  prepareAgentHarnessNativeToolPolicies,
+  nativeHarnessPolicyRoute,
   resolvePluginHarnessDenyAllToolPolicyPrompt,
   type ResolvedPluginHarnessToolPolicies,
 } from "./execution-environment.js";
@@ -25,12 +27,11 @@ export async function preparePluginHarnessParams<
   nativePermissionsConsented: boolean,
   setInputAttachmentReadAllowed: (allowed: boolean) => void,
   hasRuntimePluginToolGrant: boolean,
-  webSearchModel?: ModelRef | null,
+  boundModel?: ModelRef | null,
   setToolPolicyScope?: (
     scope: "conversation" | "turn" | undefined,
     sessionEventSteerEligible?: boolean,
   ) => void,
-  setToolPolicies?: (policies: ResolvedPluginHarnessToolPolicies) => void,
 ): Promise<T> {
   const boundary = "plugin harness handoff";
   const resolvedApiKey = params.resolvedApiKey
@@ -44,34 +45,39 @@ export async function preparePluginHarnessParams<
     currentInboundContext === params.currentInboundContext
       ? params
       : { ...params, model, resolvedApiKey, currentInboundContext };
-  const policies = await preparePluginHarnessToolPolicies(
+  const policies = await prepareAgentHarnessNativeToolPolicies(
     preparedParams,
-    harness.conversationToolPolicySupport === "exact"
-      ? harness.conversationToolPolicySafeDenyTools
-      : undefined,
-    harness.conversationToolPolicyNativeTools,
-    webSearchModel === undefined
-      ? {
-          provider: preparedParams.model.provider,
-          model: preparedParams.modelId,
-        }
-      : webSearchModel,
+    harness,
+    nativeHarnessPolicyRoute(preparedParams, preparedParams.config, boundModel),
   );
-  setToolPolicies?.(policies);
   if (policies.requiresLiveToolAuthority) {
     assertPluginHarnessConversationToolPolicySupport(harness, true);
   }
+  const hostToolOnly =
+    isHostScopedAgentToolActive("openclaw") && isSystemAgentOnlyAllowlist(params.toolsAllow);
+  const restricted = !hostToolOnly && policies.toolPolicyRestricted;
+  assertPluginHarnessConversationToolPolicySupport(
+    harness,
+    restricted && !nativePermissionsConsented,
+    () => describeAgentHarnessToolPolicyBlock(policies, harness),
+  );
   const policyParams = {
     ...preparedParams,
+    permissionMode: nativePermissionsConsented
+      ? ("full" as const)
+      : harness.executionEnvironment === "host-only" && preparedParams.permissionMode === "full"
+        ? undefined
+        : preparedParams.permissionMode,
     preparedWebSearchPolicy: policies.webSearchPolicy,
     pluginHarnessToolPolicySafeDeniedTools:
       policies.safeDeniedToolNames.length > 0 ? policies.safeDeniedToolNames : undefined,
-    pluginHarnessToolPolicyRestricted: policies.toolPolicyRestricted,
+    pluginHarnessToolPolicyRestricted: restricted,
     pluginHarnessToolPolicyScope: hasRuntimePluginToolGrant ? "turn" : policies.toolPolicyScope,
   };
-  const effectiveParams = nativePermissionsConsented
-    ? { ...policyParams, permissionMode: "full" as const }
-    : applyPluginHarnessDenyAllToolPolicy(policyParams, policies);
+  const effectiveParams =
+    nativePermissionsConsented || hostToolOnly
+      ? policyParams
+      : applyPluginHarnessDenyAllToolPolicy(policyParams, policies);
   setToolPolicyScope?.(
     effectiveParams.pluginHarnessToolPolicyScope,
     effectiveParams.pluginHarnessToolPolicyScope === "conversation" &&
@@ -110,9 +116,6 @@ function foldRuntimeEventContext(
 function applyPluginHarnessDenyAllToolPolicy<
   T extends import("./types.js").AgentHarnessAttemptParamsV3,
 >(params: T, policies: ResolvedPluginHarnessToolPolicies): T {
-  if (isHostScopedAgentToolActive("openclaw") && isSystemAgentOnlyAllowlist(params.toolsAllow)) {
-    return params;
-  }
   const prompt = resolvePluginHarnessDenyAllToolPolicyPrompt(policies);
   if (!prompt) {
     return params;

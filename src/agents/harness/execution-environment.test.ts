@@ -201,7 +201,12 @@ it.each([
   ["an owner chat with unset modes", {}, true, true],
   ["a guest chat with unset modes", {}, false, false],
   ["a subagent with only an owner spawn receipt", { spawnedBySenderIsOwner: true }, false, false],
-  ["an explicit Full Access chat", { permissionMode: "full", sandboxMode: "off" }, false, true],
+  [
+    "a non-owner in a Full Access chat",
+    { permissionMode: "full", sandboxMode: "off" },
+    false,
+    false,
+  ],
   ["an owner chat with explicit workspace mode", { permissionMode: "workspace" }, true, "refused"],
 ] as const)("applies remembered agent consent to %s", async (_name, entry, owner, expected) => {
   await withOpenClawTestState({ label: "remembered-native-consent" }, async (state) => {
@@ -248,5 +253,36 @@ it.each([
       callerCanConsent: owner,
     });
     expect(restriction).toBeUndefined();
+  });
+});
+
+it("classifies a remembered owner preference without waiving session policy", async () => {
+  const sessionKey = "agent:main:main";
+  const entry = { sessionId: input.sessionId, updatedAt: 1 };
+  const harness = { id: "fixture", label: "Fixture", executionEnvironment: "host-only" as const };
+  const classify = (cfg: OpenClawConfig, exact = false) =>
+    resolveAgentHarnessSessionExecutionRestriction({
+      cfg,
+      agentId: "main",
+      sessionKey,
+      entry,
+      preparedSessionCapabilityEntry: { sessionKey, entry },
+      callerCanConsent: true,
+      harness: { ...harness, conversationToolPolicySupport: exact ? "exact" : undefined },
+    });
+  const cfg: OpenClawConfig = {
+    agents: { entries: { main: { nativeRuntimeConsent: [harness.id] } } },
+  };
+  await withOpenClawTestState({ scenario: "minimal" }, async () => {
+    expect(classify(cfg)).toBeUndefined();
+    expect(classify({ ...cfg, tools: { exec: { security: "deny" } } })).toBeUndefined();
+    expect(classify({ ...cfg, tools: { exec: { host: "node" } } })?.reason).toBe(
+      "remote-execution",
+    );
+    expect(classify({ ...cfg, ...denyExec })?.reason).toBe("tool-policy");
+    expect(classify({ ...cfg, ...denyExec }, true)).toBeUndefined();
+    expect(classify({ ...cfg, tools: { fs: { workspaceOnly: true } } })?.reason).toBe(
+      "workspace-only",
+    );
   });
 });

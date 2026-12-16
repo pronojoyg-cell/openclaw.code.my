@@ -18,6 +18,7 @@ import { createPathResolutionEnv, withEnvAsync } from "../test-utils/env.js";
 import { VERSION } from "../version.js";
 import { createConfigIO } from "./io.factory.js";
 import type { ConfigIoFactoryOptions } from "./io.types.js";
+import { hasRememberedNativeRuntimeConsent } from "./native-runtime-consent.js";
 import { normalizeExecSafeBinProfilesInConfig } from "./normalize-exec-safe-bin.js";
 import type { OpenClawConfig } from "./types.openclaw.js";
 
@@ -52,6 +53,26 @@ async function fixture(authored: unknown, extra: ConfigIoFactoryOptions = {}) {
   await write(authored);
   return { configPath, logger, options, write, io: createConfigIO(options) };
 }
+
+it("loads saved native runtime IDs without granting consent to a replacement runtime or another agent", async () => {
+  const consent = ["claude-cli", "acp-opencode"];
+  const { io, configPath } = await fixture({
+    agents: {
+      ownership: "explicit",
+      entries: { main: { nativeRuntimeConsent: consent }, other: {} },
+    },
+  });
+  const before = await fs.readFile(configPath, "utf8");
+  const { valid, runtimeConfig, issues } = await io.readConfigFileSnapshot();
+  expect(issues).toEqual([]);
+  expect(valid).toBe(true);
+  expect(runtimeConfig.agents?.entries?.main?.nativeRuntimeConsent).toEqual(consent);
+  expect(hasRememberedNativeRuntimeConsent(runtimeConfig, "main", "acp-opencode")).toBe(true);
+  expect(hasRememberedNativeRuntimeConsent(runtimeConfig, "main", "claude-cli")).toBe(true);
+  expect(hasRememberedNativeRuntimeConsent(runtimeConfig, "main", "claude")).toBe(false);
+  expect(hasRememberedNativeRuntimeConsent(runtimeConfig, "other", "acp-opencode")).toBe(false);
+  await expect(fs.readFile(configPath, "utf8")).resolves.toBe(before);
+});
 
 it("leaves retired context-budget shapes for Doctor instead of normalizing runtime reads", async () => {
   const provider = {

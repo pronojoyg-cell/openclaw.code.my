@@ -5,10 +5,10 @@ import {
   rememberNativeRuntimeConsent,
 } from "../../config/native-runtime-consent.js";
 import { readRuntimeConfig } from "../../config/runtime-snapshot.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { DEFAULT_PLUGIN_APPROVAL_TIMEOUT_MS } from "../../infra/plugin-approvals.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import type { AdmittedRunContext } from "../admitted-run-context.js";
+import { resolveSessionAgentId } from "../agent-scope.js";
+import type { EmbeddedRunAttemptParams } from "../embedded-agent-runner/run/types.js";
 import { createGatewayApprovalBroker } from "./gateway-approval-broker.js";
 import { nativeRuntimeConsentDescription, nativeRuntimeConsentTitle } from "./setup-consent.js";
 
@@ -26,24 +26,31 @@ const asked = new Set<string>();
  * Returns true once the written consent is active in the runtime config; the caller
  * re-runs preflight.
  */
-export async function offerNativeRuntimeConsent(params: {
-  config: OpenClawConfig | undefined;
-  harness: Readonly<{ id: string; label: string }>;
-  ownerPluginId: string;
-  agentId: string;
-  sessionId: string;
-  sessionKey: string;
-  admittedRunContext: AdmittedRunContext;
-  turnSource: Readonly<{
-    channel?: string;
-    to?: string;
-    accountId?: string;
-    threadId?: string | number;
-  }>;
-  assertActive: () => void;
-  signal?: AbortSignal;
-}): Promise<boolean> {
-  const key = `${params.sessionId}\0${params.harness.id}`;
+export async function offerNativeRuntimeConsent(
+  params: Pick<
+    EmbeddedRunAttemptParams,
+    | "config"
+    | "agentId"
+    | "sessionKey"
+    | "sessionId"
+    | "admittedRunContext"
+    | "abortSignal"
+    | "messageChannel"
+    | "messageProvider"
+    | "currentMessagingTarget"
+    | "currentChannelId"
+    | "agentAccountId"
+    | "currentThreadTs"
+  >,
+  harness: Readonly<{ id: string; label: string }>,
+  ownerPluginId: string,
+  assertActive: () => void,
+): Promise<boolean> {
+  if (!params.sessionKey) {
+    return false;
+  }
+  const agentId = resolveSessionAgentId(params);
+  const key = `${params.sessionId}\0${harness.id}`;
   if (asked.has(key)) {
     return false;
   }
@@ -51,17 +58,17 @@ export async function offerNativeRuntimeConsent(params: {
   const callerContext = await import("../tools/gateway-caller-context.js");
   const callerIdentity = callerContext.createAdmittedGatewayToolCallerIdentity({
     admittedRunContext: params.admittedRunContext,
-    receiptAuthority: params.assertActive,
-    agentId: params.agentId,
+    receiptAuthority: assertActive,
+    agentId,
     sessionKey: params.sessionKey,
-    turnSourceChannel: params.turnSource.channel,
-    turnSourceTo: params.turnSource.to,
-    turnSourceAccountId: params.turnSource.accountId,
-    turnSourceThreadId: params.turnSource.threadId,
+    turnSourceChannel: params.messageChannel ?? params.messageProvider,
+    turnSourceTo: params.currentMessagingTarget ?? params.currentChannelId,
+    turnSourceAccountId: params.agentAccountId,
+    turnSourceThreadId: params.currentThreadTs,
   });
   const broker = createGatewayApprovalBroker({
-    pluginId: params.ownerPluginId,
-    assertActive: params.assertActive,
+    pluginId: ownerPluginId,
+    assertActive,
     withCaller: async (run, signal) =>
       await callerContext.withGatewayToolCallerIdentity(
         callerIdentity && signal
@@ -70,18 +77,18 @@ export async function offerNativeRuntimeConsent(params: {
         run,
       ),
   });
-  const agentName = params.config?.agents?.entries?.[params.agentId]?.name ?? params.agentId;
+  const agentName = params.config?.agents?.entries?.[agentId]?.name ?? agentId;
   let decision: string | null | undefined;
   try {
     const requested = await broker.requestApproval({
-      title: nativeRuntimeConsentTitle(params.harness.label),
-      description: nativeRuntimeConsentDescription(params.harness.label, agentName),
+      title: nativeRuntimeConsentTitle(harness.label),
+      description: nativeRuntimeConsentDescription(harness.label, agentName),
       severity: "warning",
-      toolName: params.harness.id,
+      toolName: harness.id,
       allowedDecisions: ["allow-always", "deny"],
       timeoutMs: DEFAULT_PLUGIN_APPROVAL_TIMEOUT_MS,
       transportTimeoutMs: DEFAULT_PLUGIN_APPROVAL_TIMEOUT_MS + 10_000,
-      signal: params.signal,
+      signal: params.abortSignal,
     });
     decision = requested?.id
       ? (
@@ -89,39 +96,37 @@ export async function offerNativeRuntimeConsent(params: {
             approvalId: requested.id,
             timeoutMs: DEFAULT_PLUGIN_APPROVAL_TIMEOUT_MS,
             transportTimeoutMs: DEFAULT_PLUGIN_APPROVAL_TIMEOUT_MS + 10_000,
-            signal: params.signal,
+            signal: params.abortSignal,
           })
         )?.decision
       : requested?.decision;
   } catch (error) {
-    params.signal?.throwIfAborted();
-    log.warn(`${params.harness.label} permission consent was not requested: ${String(error)}`);
+    params.abortSignal?.throwIfAborted();
+    log.warn(`${harness.label} permission consent was not requested: ${String(error)}`);
     return false;
   }
-  params.assertActive();
+  assertActive();
   if (decision !== "allow-always") {
     return false;
   }
   await mutateConfigFileWithRetry({
     afterWrite: { mode: "auto" },
     mutate: (draft) => {
-      draft.agents = rememberNativeRuntimeConsent(draft, params.agentId, params.harness.id).agents;
+      draft.agents = rememberNativeRuntimeConsent(draft, agentId, harness.id).agents;
     },
   });
   // A Gateway applies saved config through its reloader shortly after the write; this
   // turn's preflight and dispatch checks read the runtime config, so wait for it.
   const deadline = Date.now() + ACTIVATION_TIMEOUT_MS;
-  while (
-    !hasRememberedNativeRuntimeConsent(readRuntimeConfig(), params.agentId, params.harness.id)
-  ) {
+  while (!hasRememberedNativeRuntimeConsent(readRuntimeConfig(), agentId, harness.id)) {
     if (Date.now() >= deadline) {
       log.warn(
-        `${params.harness.label} permission consent was saved but is not active yet; it applies from the next turn.`,
+        `${harness.label} permission consent was saved but is not active yet; it applies from the next turn.`,
       );
       return false;
     }
-    await sleep(ACTIVATION_POLL_MS, undefined, { signal: params.signal });
-    params.assertActive();
+    await sleep(ACTIVATION_POLL_MS, undefined, { signal: params.abortSignal });
+    assertActive();
   }
   return true;
 }

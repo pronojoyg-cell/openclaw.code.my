@@ -345,42 +345,23 @@ own private session rather than the attached one, and `/acpx` notes this.
 Enable an installed agent from **Models → Installed agents**. For a runtime that
 uses its own native permissions, OpenClaw asks **Use {runtime}’s native permissions?**
 before enabling it. Accepting remembers consent for the selected OpenClaw agent
-in the same config update as enablement. New chats using that runtime then start
-with **Full access** and optional sandboxing off, without repeating the prompt.
-Enabling a native app does not sign you in to that app.
+in the same config update as enablement. Enabling a native app does not sign you in.
 
-A runtime without remembered consent, for example one OpenClaw enabled
-automatically because its CLI is on `PATH`, asks the same question once, as an
-approval with **Always allow** and **Deny**, at the start of the owner's first
-chat turn with it. This works on any channel that shows approvals. **Always allow**
-remembers consent for the OpenClaw agent, as enabling does, and the turn continues
-with Full access. **Deny**, or no answer, remembers nothing: the chat keeps its
-current permission mode, and OpenClaw does not ask again in that chat until the
-Gateway restarts. Scheduled runs and other senders never see the question.
+On an eligible owner turn, an automatically enabled runtime can ask the same question.
+**Always allow** remembers the choice for that agent. **Deny** or no answer
+changes nothing and suppresses the offer in that chat until the Gateway restarts.
 
-In a **Full access** chat, including a chat that runs with Full access through
-remembered consent, OpenClaw approves the agent's ACP tool permission requests
-without an approval prompt. When the agent's tool restrictions keep it in a contained workspace,
-OpenClaw still approves calls to its own `openclaw` MCP tools, matched by
-exact tool name, and denies the agent's native tools. Remembered consent also covers the owner's
-scheduled automations on that agent, unless the automation limits its tools.
-A request still becomes an OpenClaw approval when
-the chat runs without Full access, or when the turn tightens exec with
-`/exec ask=...` or `/exec security=...` or the agent's own `tools.exec.ask` or
-`tools.exec.security`. If a request is denied, or nobody answers it, and the
-agent returns no answer, the turn fails with an error, and an automation run
-reports the failure.
+Remembered consent applies only to an unrestricted turn from a live owner. It does
+not change stored chat permissions, turn off a sandbox, or waive tool, workspace,
+or exec approval policies. A scheduled run without a live owner cannot use it.
+If the harness cannot enforce a restriction, OpenClaw refuses the turn instead
+of handing the harness Full access. This includes hidden-worker limits on direct
+sends and further spawns.
 
-The native agent uses its own permissions on the Gateway host. OpenClaw does not
-claim to enforce its optional tool restrictions inside that agent. Other agents
-and their chats stay unchanged, and tools hosted by OpenClaw retain their policy.
-Remove the runtime ID from `agents.entries.<agentId>.nativeRuntimeConsent` to
-revoke remembered consent. Disabling and re-enabling the app does not erase it.
-
-For a runtime configured manually without remembered consent, the Control UI
-still offers **Continue for this session** to an administrator when selecting the
-runtime or sending a message with that selection. This fallback changes only
-that chat's permissions.
+For recoverable restrictions the Control UI can offer **Continue for this session**.
+Only explicit confirmation by an authorized administrator changes that chat’s
+permissions. Remove a harness ID from the agent’s remembered list to revoke the
+setup choice. Disabling and re-enabling the app does not erase it.
 
 Declining leaves permissions unchanged and keeps the message unsent. A first send
 can create an empty chat so confirmation is bound to that chat, but no message is
