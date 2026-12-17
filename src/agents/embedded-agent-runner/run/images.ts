@@ -207,7 +207,7 @@ function describeMediaLoadFailure(error: unknown): string {
 }
 
 async function loadMediaFromRef(
-  ref: MediaFileRef & { workspaceDir?: string },
+  ref: MediaFileRef & { workspaceDir?: string; staged?: boolean },
   options: PromptMediaOptions,
   label: string,
   attachment = false,
@@ -215,6 +215,7 @@ async function loadMediaFromRef(
   options.signal?.throwIfAborted();
   const gatewayAttachment =
     attachment &&
+    ref.staged !== true &&
     Boolean(
       ref.type === "media-uri" ||
       getAgentWorkspaceAccess(
