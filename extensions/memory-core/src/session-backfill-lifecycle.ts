@@ -23,6 +23,9 @@ import {
 
 const SESSION_BACKFILL_BASELINE_KEY_PREFIX = "complete-baseline:";
 
+const SESSION_BACKFILL_ROLLED_BACK_KEY_PREFIX = "rolled-back:";
+const SESSION_BACKFILL_CORPUS_OUTPUT_RE = /^\d{4}-\d{2}-\d{2}\.[A-Za-z0-9_-]{43}$/u;
+
 type SessionBackfillRewindCandidate = {
   contentIndex: number;
   output?: string;
@@ -35,6 +38,7 @@ type SessionBackfillRewindBatch = {
   version: 1;
   candidates: SessionBackfillRewindCandidate[];
   applied?: true;
+  rolledBack?: true;
 };
 
 type SessionBackfillBaseline = {
@@ -141,8 +145,30 @@ function indexCorpusDay(day: string, raw: string) {
   const positions = Map.groupBy(lines.keys(), (index) => lines[index]!);
   let outputs: Map<string, number> | undefined;
   let released: ReleasedQuotes | undefined;
+  const unownedCache = new WeakMap<Set<string>, Map<string, boolean>>();
   return {
     count: (rendered: string) => positions.get(rendered)?.length ?? 0,
+    hasUnowned(rendered: string, ownedOutputs: Set<string>): boolean {
+      let cachedByRendered = unownedCache.get(ownedOutputs);
+      const cached = cachedByRendered?.get(rendered);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const total = positions.get(rendered)?.length ?? 0;
+      let unowned = false;
+      for (let occurrence = 0; occurrence < total; occurrence++) {
+        if (!ownedOutputs.has(corpusOutput(day, rendered, occurrence))) {
+          unowned = true;
+          break;
+        }
+      }
+      if (!cachedByRendered) {
+        cachedByRendered = new Map();
+        unownedCache.set(ownedOutputs, cachedByRendered);
+      }
+      cachedByRendered.set(rendered, unowned);
+      return unowned;
+    },
     findOutput(output: string) {
       if (!outputs) {
         outputs = new Map();
@@ -182,11 +208,26 @@ async function readBackfillHistory(workspaceDir: string) {
   const rewindFrom = new Map<string, number>();
   const pending: Array<{ hash: string; output: string }> = [];
   const released: SessionBackfillRewindCandidate[] = [];
+  const rolledBack: SessionBackfillRewindCandidate[] = [];
+  const rolledBackOutputs = new Set<string>();
   for (const { value } of await readRewindEntries(workspaceDir)) {
     if (!isSessionBackfillRewindBatch(value)) {
       continue;
     }
-    for (const item of value.candidates.filter(isSessionBackfillRewindCandidate)) {
+    const items = value.candidates.filter(isSessionBackfillRewindCandidate);
+    if (value.rolledBack) {
+      rolledBack.push(...items);
+      for (const item of items) {
+        if (
+          typeof item.output === "string" &&
+          SESSION_BACKFILL_CORPUS_OUTPUT_RE.test(item.output)
+        ) {
+          rolledBackOutputs.add(item.output);
+        }
+      }
+      continue;
+    }
+    for (const item of items) {
       rewindFrom.set(
         item.stateKey,
         Math.min(rewindFrom.get(item.stateKey) ?? Infinity, item.contentIndex),
@@ -200,7 +241,7 @@ async function readBackfillHistory(workspaceDir: string) {
         released.push(item);
       } else if (
         typeof item.output === "string" &&
-        /^\d{4}-\d{2}-\d{2}\.[A-Za-z0-9_-]{43}$/u.test(item.output)
+        SESSION_BACKFILL_CORPUS_OUTPUT_RE.test(item.output)
       ) {
         pending.push({ hash: item.hash, output: item.output });
       }
@@ -209,9 +250,11 @@ async function readBackfillHistory(workspaceDir: string) {
   return {
     applied,
     written,
+    ownedOutputs: new Set([...written, ...rolledBackOutputs]),
     rewindFrom,
     pending: Map.groupBy(pending, (item) => item.hash),
     owners: Map.groupBy(pending, (item) => item.output),
+    rolledBack: Map.groupBy(rolledBack, (item) => item.hash),
     releasedByHash: Map.groupBy(released, (item) => item.hash),
     releasedByScope: Map.groupBy(released, (item) => item.scope),
   };
@@ -256,6 +299,20 @@ export function openSessionBackfillJournal(
     getOrCreate(releasedSeen, scope, () => new Set(seenMessages[scope]?.filter(isReleasedHash)));
   let history: ReturnType<typeof readBackfillHistory> | undefined;
 
+  function possibleCorpusDays(candidate: SessionIngestionCandidate): Set<string> {
+    const possibleDays = new Set([candidate.day]);
+    const { timestampMs } = candidate.released;
+    if (timestampMs > 0) {
+      for (const offset of [-86_400_000, 0, 86_400_000]) {
+        const date = new Date(timestampMs + offset);
+        if (Number.isFinite(date.getTime())) {
+          possibleDays.add(date.toISOString().slice(0, 10));
+        }
+      }
+    }
+    return possibleDays;
+  }
+
   async function matchesRelease(
     candidate: SessionIngestionCandidate,
     prior: Awaited<ReturnType<typeof readBackfillHistory>>,
@@ -270,14 +327,7 @@ export function openSessionBackfillJournal(
       if (!sources.size) {
         return false;
       }
-      const possibleDays = new Set([candidate.day]);
-      for (const offset of [-86_400_000, 0, 86_400_000]) {
-        const date = new Date(timestampMs + offset);
-        if (Number.isFinite(date.getTime())) {
-          possibleDays.add(date.toISOString().slice(0, 10));
-        }
-      }
-      for (const day of possibleDays) {
+      for (const day of possibleCorpusDays(candidate)) {
         const corpus = await corpusDay(day);
         for (const source of sources) {
           if (corpus.hasReleasedQuote(source, candidate.snippet)) {
@@ -357,6 +407,9 @@ export function openSessionBackfillJournal(
   return {
     async inspect(
       candidate: SessionIngestionCandidate,
+      options?: {
+        consumedBeforeLine?: number;
+      },
     ): Promise<"applied" | "copy" | "unresolved" | SessionBackfillCandidate["existingCorpusLine"]> {
       const prior = await (history ??= readBackfillHistory(workspaceDir));
       if (prior.applied.has(candidate.hash)) {
@@ -381,7 +434,48 @@ export function openSessionBackfillJournal(
           disputed = true;
         }
       }
-      return disputed || (await matchesRelease(candidate, prior)) ? "unresolved" : undefined;
+      if (disputed || (await matchesRelease(candidate, prior))) {
+        return "unresolved";
+      }
+      const rolled = prior.rolledBack.get(candidate.hash);
+      if (rolled) {
+        for (const { output } of rolled) {
+          if (
+            typeof output !== "string" ||
+            !SESSION_BACKFILL_CORPUS_OUTPUT_RE.test(output) ||
+            prior.written.has(output) ||
+            prior.owners.get(output)?.some((owner) => owner.hash !== candidate.hash)
+          ) {
+            continue;
+          }
+          const day = output.slice(0, 10);
+          const line = (await corpusDay(day)).findOutput(output);
+          if (line !== undefined) {
+            return { day, output, line };
+          }
+        }
+        return undefined;
+      }
+      if (
+        options?.consumedBeforeLine !== undefined &&
+        candidate.contentIndex < options.consumedBeforeLine
+      ) {
+        const candidateDays = possibleCorpusDays(candidate);
+        for (const day of candidateDays) {
+          if ((await corpusDay(day)).hasUnowned(candidate.rendered, prior.ownedOutputs)) {
+            return "unresolved";
+          }
+        }
+        if (candidate.released.sqliteScope) {
+          const legacySource = candidate.released.sqliteScope.replace(":", "/");
+          for (const day of candidateDays) {
+            if ((await corpusDay(day)).hasReleasedQuote(legacySource, candidate.snippet)) {
+              return "unresolved";
+            }
+          }
+        }
+      }
+      return undefined;
     },
     recordCopies: (copies: SessionIngestionCandidate[]) =>
       write(
@@ -426,7 +520,9 @@ export async function rewindSessionBackfillIngestionState(params: {
       "complete" in entry.value &&
       entry.value.agentId === params.agentId,
   );
-  const batchEntries = entries.filter((entry) => isSessionBackfillRewindBatch(entry.value));
+  const batchEntries = entries.filter(
+    (entry) => isSessionBackfillRewindBatch(entry.value) && !entry.value.rolledBack,
+  );
   const candidates = batchEntries.flatMap((entry) =>
     isSessionBackfillRewindBatch(entry.value)
       ? entry.value.candidates.filter(isSessionBackfillRewindCandidate)
@@ -463,14 +559,28 @@ export async function rewindSessionBackfillIngestionState(params: {
     }
   }
   const files = { ...state.files };
-  for (const [stateKey, lastContentLine] of rewindLineByStateKey) {
+  for (const [stateKey, rewindLine] of rewindLineByStateKey) {
     const current = files[stateKey];
     if (current) {
       files[stateKey] = {
         ...current,
-        lastContentLine: Math.min(current.lastContentLine, lastContentLine),
+        backfillContentLine: Math.min(
+          current.backfillContentLine ?? current.lastContentLine,
+          rewindLine,
+        ),
       };
     }
+  }
+  if (completeCoverage) {
+    const key =
+      SESSION_BACKFILL_ROLLED_BACK_KEY_PREFIX +
+      createHash("sha256").update(JSON.stringify(candidates)).digest("hex");
+    await writeMemoryCoreWorkspaceEntry<SessionBackfillRewindBatch>({
+      namespace: SESSION_BACKFILL_REWIND_NAMESPACE,
+      workspaceDir: params.workspaceDir,
+      key,
+      value: { version: 1, candidates, rolledBack: true },
+    });
   }
   await writeSessionIngestionState(params.workspaceDir, { ...state, files, seenMessages });
   await deleteSessionBackfillRewindBatches(params.workspaceDir, batchEntries);
@@ -511,7 +621,21 @@ export async function resetSessionBackfillIngestionState(params: {
   workspaceDir: string;
   agentId: string;
 }): Promise<void> {
-  const state = await readSessionIngestionState(params.workspaceDir);
+  const [state, rewindEntries] = await Promise.all([
+    readSessionIngestionState(params.workspaceDir),
+    readRewindEntries(params.workspaceDir),
+  ]);
+  const agentRolledBack = rewindEntries.filter(
+    (entry) =>
+      isSessionBackfillRewindBatch(entry.value) &&
+      entry.value.rolledBack === true &&
+      entry.value.candidates.some(
+        (candidate) =>
+          isSessionBackfillRewindCandidate(candidate) &&
+          (candidate.stateKey.startsWith(`${params.agentId}:`) ||
+            belongsToAgentSeenState(candidate.scope, params.agentId)),
+      ),
+  );
   await writeSessionIngestionState(params.workspaceDir, {
     ...state,
     files: Object.fromEntries(
@@ -523,4 +647,7 @@ export async function resetSessionBackfillIngestionState(params: {
       ),
     ),
   });
+  if (agentRolledBack.length > 0) {
+    await deleteSessionBackfillRewindBatches(params.workspaceDir, agentRolledBack);
+  }
 }

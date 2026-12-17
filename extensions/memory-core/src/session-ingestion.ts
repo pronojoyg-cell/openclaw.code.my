@@ -91,6 +91,7 @@ type SessionIngestionScan = {
   status: "absent" | "excluded" | "unavailable" | "unchanged" | "scanned";
   candidates: SessionIngestionCandidate[];
   fileState?: SessionIngestionFileState;
+  snapshotMatched?: boolean;
   legacyMatch?: { firstLine: number; count: number };
   scannedEndIndex: number;
 };
@@ -425,13 +426,26 @@ export async function scanSessionIngestionSource(params: {
     }
     scan = rescan;
   }
+  const nextLast = Math.min(scan.scannedEndIndex, scan.progressBlockIndex ?? Infinity);
+  let backfillContentLine: number | undefined;
+  if (!previous || !previousSnapshotMatches) {
+    backfillContentLine = Math.min(nextLast, scan.firstSkippedIndex ?? nextLast);
+  } else if (previous.backfillContentLine === undefined) {
+    backfillContentLine = undefined;
+  } else if (previous.backfillContentLine >= previous.lastContentLine) {
+    backfillContentLine = Math.min(nextLast, scan.firstSkippedIndex ?? nextLast);
+  } else {
+    backfillContentLine = Math.min(summary.lineCount, previous.backfillContentLine);
+  }
   return {
     status: "scanned",
     candidates: scan.candidates,
     fileState: {
       ...terminalState,
-      lastContentLine: Math.min(scan.scannedEndIndex, scan.progressBlockIndex ?? Infinity),
+      lastContentLine: nextLast,
+      ...(backfillContentLine !== undefined ? { backfillContentLine } : {}),
     },
+    ...(previousSnapshotMatches ? { snapshotMatched: true } : {}),
     ...(scan.legacyMatch ? { legacyMatch: scan.legacyMatch } : {}),
     scannedEndIndex: scan.scannedEndIndex,
   };
@@ -452,6 +466,7 @@ async function scanSessionEntryLines(
     segment: number;
     legacyMatch?: { firstLine: number; count: number };
     candidates: SessionIngestionCandidate[];
+    firstSkippedIndex?: number;
     progressBlockIndex?: number;
     scannedEndIndex: number;
   } => ({
@@ -499,6 +514,8 @@ async function scanSessionEntryLines(
     if (disposition !== "include") {
       if (disposition === "block") {
         state.progressBlockIndex ??= index;
+      } else {
+        state.firstSkippedIndex ??= index;
       }
       return;
     }
