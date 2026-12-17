@@ -118,6 +118,7 @@ function recallEventResult(result: MemorySearchResult) {
 }
 
 export async function recordShortTermRecalls(params: {
+  forwardSearchRecall?: () => Promise<void> | undefined;
   workspaceDir?: string;
   query: string;
   results: Array<
@@ -180,7 +181,15 @@ export async function recordShortTermRecalls(params: {
   }
   const todayBucket = formatMemoryDreamingDay(nowMs, params.timezone);
   await withMemoryWorkspaceLock(workspaceDir, async () => {
-    const store = await readStore(workspaceDir, nowIso);
+    const [snapshot] = await Promise.allSettled([readStore(workspaceDir, nowIso)]);
+    const forwarded = params.forwardSearchRecall?.();
+    if (forwarded) {
+      return forwarded;
+    }
+    if (snapshot.status === "rejected") {
+      throw snapshot.reason;
+    }
+    const store = snapshot.value;
     const forgottenByAgent = new Map<string, Set<string>>();
     for (const [agentId, sessionIds] of sourceSessions) {
       forgottenByAgent.set(
