@@ -18,8 +18,10 @@ import type { SessionControllerWatchdogAttempt } from "../../sessions/session-co
 import { recordSessionHumanDirectMessage } from "../../sessions/session-state-events.js";
 import { recordSubagentTerminalState } from "../../sessions/subagent-terminal-state.js";
 import {
+  ACP_METADATA_PERSIST_FAILED,
   AcpRuntimeError,
   formatAcpErrorChain,
+  isAcpMetadataPersistError,
   isStaleRuntimeHandle,
   toAcpRuntimeError,
 } from "../runtime/errors.js";
@@ -271,7 +273,7 @@ export async function runManagerTurn(params: {
             .map((attempt) => `${attempt.backend}: ${attempt.error}`)
             .join(" | ");
           const errorToRecord =
-            backendAttempts.length > 1
+            backendAttempts.length > 1 && !isAcpMetadataPersistError(error)
               ? new AcpRuntimeError(
                   error.code,
                   `All ACP backends failed (${backendAttempts.length}): ${failedBackends}`,
@@ -361,6 +363,7 @@ export async function runManagerTurn(params: {
                   signal.aborted
                     ? (cancellationControl ?? control?.initialRead.constraint)
                     : undefined,
+                revalidateControl: () => (signal.aborted ? revalidateCancellation() : undefined),
                 assertMetadataCommitAllowed: (locator) => {
                   if (signal.aborted) {
                     assertCancellationCurrent();
@@ -658,13 +661,20 @@ export async function runManagerTurn(params: {
                 .catch(cancellationCleanupFailed);
               return;
             } catch (error) {
-              const acpError = toAcpRuntimeError({
+              let acpError = toAcpRuntimeError({
                 error,
                 fallbackCode: activeTurnStarted ? "ACP_TURN_FAILED" : "ACP_SESSION_INIT_FAILED",
                 fallbackMessage: activeTurnStarted
                   ? "ACP turn failed before completion."
                   : "Could not initialize ACP session runtime.",
               });
+              if (!activeTurnStarted && isAcpMetadataPersistError(acpError)) {
+                acpError = new AcpRuntimeError(
+                  "ACP_SESSION_INIT_FAILED",
+                  "OpenClaw couldn't save the conversation change and did not send the message.",
+                  { cause: acpError.cause, detailCode: ACP_METADATA_PERSIST_FAILED },
+                );
+              }
               assertActorCurrent();
               if (
                 !activeTurnStarted &&
@@ -712,6 +722,7 @@ export async function runManagerTurn(params: {
                 signal.aborted ||
                 (displaced && !activeTurnStarted) ||
                 isAcpOwnerRepairRequired(acpError) ||
+                isAcpMetadataPersistError(acpError) ||
                 !isFailoverWorthyBackendError(backendAttempt) ||
                 backendIdx >= candidateBackends.length - 1
               ) {
