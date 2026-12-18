@@ -229,7 +229,9 @@ see [Linux system service run by another account](#linux-system-service-run-by-a
 
 App-owned packages declare their update owner in `openclaw-install-owner.json`
 at the package root. For `owner: "macos-app"`, update OpenClaw.app through its
-app updater to update the bundled Gateway and runtime together. The official
+app updater to update the bundled Gateway and runtime together, or follow
+[Switch an app-managed Gateway to npm](/platforms/mac/bundled-gateway#switch-an-app-managed-gateway-to-npm)
+to hand an existing local Gateway over to an independent npm install. The official
 container image declares `owner: "container-image"`: pull the new image and
 recreate the container. `openclaw update`, `openclaw update repair`, and Gateway
 update requests return the marker's update hint without changing the package or
