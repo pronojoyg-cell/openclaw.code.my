@@ -6,6 +6,7 @@ import {
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { resolveNonNegativeIntegerOption } from "openclaw/plugin-sdk/number-runtime";
 import { normalizeAccountId } from "openclaw/plugin-sdk/routing";
+import { createRuntimeConfigReader } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import { runQueuedStoreWrite } from "openclaw/plugin-sdk/sqlite-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
@@ -15,6 +16,7 @@ import {
   resolveThreadBindingTargetKind,
   warnPluginSdkDeprecation,
 } from "openclaw/plugin-sdk/thread-bindings-session-runtime";
+import { telegramTopicCreationBlock } from "./accounts.js";
 import { getTelegramRuntime } from "./runtime.js";
 import type { TelegramRuntime } from "./runtime.types.js";
 import { loadTelegramSendModule } from "./send-runtime.js";
@@ -71,7 +73,7 @@ export async function createTelegramThreadBindingManager(
   params: TelegramThreadBindingManagerParams,
 ): Promise<TelegramThreadBindingManager> {
   const accountId = normalizeAccountId(params.accountId);
-  const prepared = { ...params };
+  const prepared = { ...params, readConfig: createRuntimeConfigReader(params.cfg) };
   return await queueBindingWork(accountId, () =>
     initializeThreadBindingManager(prepared, accountId),
   );
@@ -87,7 +89,7 @@ function queueBindingWork<T>(accountId: string, fn: () => Promise<T>): Promise<T
 }
 
 async function initializeThreadBindingManager(
-  params: TelegramThreadBindingManagerParams,
+  params: TelegramThreadBindingManagerParams & { readConfig: () => OpenClawConfig },
   accountId: string,
 ): Promise<TelegramThreadBindingManager> {
   const existing = getThreadBindingsState().managersByAccountId.get(accountId);
@@ -156,6 +158,7 @@ async function initializeThreadBindingManager(
   const activeBindings = () => listBindingsForAccount(accountId, params.cfg, explicitOwner);
   const manager: TelegramThreadBindingManager = {
     accountId,
+    currentBotUserId,
     shouldPersistMutations: () => persist,
     getIdleTimeoutMs: () => idleTimeoutMs,
     getMaxAgeMs: () => maxAgeMs,
@@ -328,6 +331,12 @@ async function initializeThreadBindingManager(
       return mutate(async () => {
         const assertCurrent = () => {
           prepared.assertCurrent?.();
+          if (prepared.placement === "child") {
+            const blocked = telegramTopicCreationBlock({ cfg: params.readConfig(), accountId });
+            if (blocked) {
+              throw new Error(blocked);
+            }
+          }
           if (privateTopic && (!botUserId || botUserId !== currentBotUserId())) {
             throw new Error(
               "Telegram bot unavailable or changed. Check the account and retry binding.",
@@ -343,7 +352,7 @@ async function initializeThreadBindingManager(
         }
         const placement = prepared.placement === "child" ? "child" : "current";
         assertCurrent();
-        const metadata = { ...prepared.metadata };
+        const { metadata } = prepared;
         const existingBinding =
           placement === "current"
             ? manager.getByConversationId(prepared.conversation.conversationId)

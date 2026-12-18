@@ -101,11 +101,15 @@ do not rewrite transcript history.
 
 ## Fork a conversation
 
-Use /fork [title] in a Telegram forum topic to create a sibling topic in the
-same supergroup. Thread bindings must be enabled and the bot needs **Manage
-Topics**. DMs, channel-direct topics, and unthreaded groups are not supported.
-The original topic keeps its session; future replies in the new topic use the
-copied session. The new topic has the same supergroup audience.
+Use `/fork [title]` inside a Telegram forum topic or your own private bot topic.
+The new topic stays in the same chat. In a supergroup, everyone who can see the
+new topic can read its recap. In a private chat, you must be the bot's direct
+conversation partner and bot topics must be enabled. Channel inboxes and
+unthreaded chats cannot use this command.
+
+Enable thread bindings and allow `actions.createForumTopic` for the account.
+In a supergroup the bot also needs **Manage Topics**. The original topic keeps
+its session. Replies in the new topic use the copied session.
 
 A new fork of a group or channel session records that room; scheduled runs the
 fork owns use the room's tool policy.
