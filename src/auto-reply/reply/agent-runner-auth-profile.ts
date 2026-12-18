@@ -1,4 +1,4 @@
-import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { resolveModelProviderAuthConfig } from "../../agents/model-auth-provider-route.js";
 import {
   resolveProviderIdForAuth,
   type ProviderAuthAliasLookupParams,
@@ -8,20 +8,30 @@ import type { FollowupRun } from "./queue.js";
 export function resolveRunAuthProfile(
   run: FollowupRun["run"],
   provider: string,
-  params?: { config?: ProviderAuthAliasLookupParams["config"] },
+  params?: { config?: ProviderAuthAliasLookupParams["config"]; model?: string },
 ): { authProfileId?: string; authProfileIdSource?: "auto" | "user" } {
   const {
     provider: primaryProvider,
     authProfileId: requestedAuthProfileId,
     authProfileIdSource,
   } = run;
-  const aliasParams = { config: params?.config ?? run.config, workspaceDir: run.workspaceDir };
-  const providerId = normalizeProviderId(provider);
-  const primaryProviderId = normalizeProviderId(primaryProvider);
+  const resolveAuthScope = (
+    candidateProvider: string,
+    model: string,
+    config: ProviderAuthAliasLookupParams["config"],
+  ) =>
+    resolveProviderIdForAuth(candidateProvider, {
+      config: resolveModelProviderAuthConfig({
+        config,
+        provider: candidateProvider,
+        modelId: model,
+        workspaceDir: run.workspaceDir,
+      }),
+      workspaceDir: run.workspaceDir,
+    });
   const sharesAuthScope =
-    (providerId !== "" && providerId === primaryProviderId) ||
-    resolveProviderIdForAuth(provider, aliasParams) ===
-      resolveProviderIdForAuth(primaryProvider, aliasParams);
+    resolveAuthScope(provider, params?.model ?? run.model, params?.config ?? run.config) ===
+    resolveAuthScope(primaryProvider, run.model, run.config);
   const authProfileId = sharesAuthScope ? requestedAuthProfileId : undefined;
   return {
     authProfileId,
@@ -33,27 +43,45 @@ export function resolveFallbackCandidateRun(
   run: FollowupRun["run"],
   provider: string,
   model: string,
+  params?: {
+    configuredAuthProfileId?: string;
+    config?: ProviderAuthAliasLookupParams["config"];
+  },
 ): FollowupRun["run"] {
   const probe = run.autoFallbackPrimaryProbe;
   const isPrimaryProbeCandidate = probe && provider === probe.provider && model === probe.model;
+  let candidateRun = run;
   if (
-    !probe ||
-    provider !== probe.fallbackProvider ||
-    isPrimaryProbeCandidate ||
-    !probe.fallbackAuthProfileId
+    probe &&
+    provider === probe.fallbackProvider &&
+    !isPrimaryProbeCandidate &&
+    probe.fallbackAuthProfileId
   ) {
-    return run;
+    candidateRun = {
+      ...run,
+      provider,
+      model: probe.fallbackModel,
+      authProfileId: probe.fallbackAuthProfileId,
+    };
+    if (probe.fallbackAuthProfileIdSource) {
+      candidateRun.authProfileIdSource = probe.fallbackAuthProfileIdSource;
+    } else {
+      delete candidateRun.authProfileIdSource;
+    }
   }
-  const candidateRun: FollowupRun["run"] = {
-    ...run,
+  const configuredAuthProfileId = params?.configuredAuthProfileId?.trim();
+  if (
+    !configuredAuthProfileId ||
+    resolveRunAuthProfile(candidateRun, provider, { ...params, model }).authProfileIdSource ===
+      "user"
+  ) {
+    return candidateRun;
+  }
+  return {
+    ...candidateRun,
     provider,
     model,
-    authProfileId: probe.fallbackAuthProfileId,
+    authProfileId: configuredAuthProfileId,
+    authProfileIdSource: "user",
   };
-  if (probe.fallbackAuthProfileIdSource) {
-    candidateRun.authProfileIdSource = probe.fallbackAuthProfileIdSource;
-  } else {
-    delete candidateRun.authProfileIdSource;
-  }
-  return candidateRun;
 }

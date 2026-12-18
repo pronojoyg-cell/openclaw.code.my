@@ -1,5 +1,7 @@
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
 import type { MediaUnderstandingDecision } from "../../packages/media-understanding-common/src/types.js";
+import type { ModelFallbackAvailability } from "../agents/model-fallback.types.js";
+import type { ModelRef } from "../agents/model-ref-shared.js";
 import type {
   ElevatedLevel,
   ReasoningLevel,
@@ -15,6 +17,8 @@ export type BuildStatusTextParams = {
   cfg: OpenClawConfig;
   preparedTtsPreferences?: PreparedTtsPreferences;
   agentId?: string;
+  modelSelectionContext?: "chat";
+  preparedFallbackSelection?: { model: ModelRef; availability: ModelFallbackAvailability };
   sessionEntry?: SessionEntry;
   sessionKey: string;
   parentSessionKey?: string;

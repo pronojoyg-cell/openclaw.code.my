@@ -2,7 +2,7 @@ import { sanitizeForLog } from "../../../packages/terminal-core/src/ansi.js";
 import { buildTerminalAgentRunFailureReplyPayload } from "../../auto-reply/reply/agent-runner-failure-reply.js";
 import { applyModelRuntimeDirective } from "../../auto-reply/reply/directive-handling.model-runtime.js";
 import type { ThinkingCatalogEntry } from "../../auto-reply/thinking.shared.js";
-import { resolveSessionAuthProfileOverrideSource } from "../../config/sessions/auth-profile-override-provenance.js";
+import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth-profile-override-provenance.js";
 import { emitAgentEvent } from "../../infra/agent-events.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
@@ -37,7 +37,10 @@ import {
   hasNewGeneratedMediaTaskForSessionKey,
 } from "../media-generation-activity.js";
 import { findModelInCatalog } from "../model-catalog-lookup.js";
-import { resolveEffectiveModelFallbacks } from "../model-selection-config.js";
+import {
+  modelFallbackOverrideFromAvailability,
+  resolveModelFallbackAvailability,
+} from "../model-selection-config.js";
 import { createModelVisibilityPolicy } from "../model-visibility-policy.js";
 import {
   AGENT_RUN_RESTART_ABORT_STOP_REASON,
@@ -289,15 +292,18 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
   let attemptMediaTaskIds = liveSwitchMediaTaskIds;
   const currentAttemptCommittedCronMedia = () =>
     hasNewGeneratedMediaTaskForSessionKey(sessionKey, attemptMediaTaskIds, sessionAgentId);
-  const resolveAttemptSessionEntry = (candidateProvider: string, candidateModel: string) =>
+  const resolveAttemptAuthContext = (candidateProvider: string, candidateModel: string) =>
     autoFallbackPrimaryProbe &&
     candidateProvider === autoFallbackPrimaryProbe.fallbackProvider &&
     !(
       candidateProvider === autoFallbackPrimaryProbe.provider &&
       candidateModel === autoFallbackPrimaryProbe.model
     )
-      ? sessionEntry
-      : sessionEntryForAttempt;
+      ? { sessionEntry, authProfileProvider: autoFallbackPrimaryProbe.fallbackProvider }
+      : {
+          sessionEntry: sessionEntryForAttempt,
+          authProfileProvider: providerForAuthProfileValidation,
+        };
   for (;;) {
     try {
       liveSwitchMediaTaskIds = getGeneratedMediaTaskIdsForSessionKey(sessionKey, sessionAgentId);
@@ -306,23 +312,33 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
         provider,
         model,
       };
-      const effectiveFallbacksOverride = isModelSelectionLocked(sessionEntry)
-        ? []
-        : (params.opts.modelFallbacksOverride ??
-          resolveEffectiveModelFallbacks({
-            cfg,
-            agentId: sessionAgentId,
-            sessionKey,
-            selectedModel: { provider, model },
-            hasSessionModelOverride:
-              hasExplicitRunOverride || Boolean(storedProviderOverride || storedModelOverride),
-            modelOverrideSource: hasExplicitRunOverride ? "user" : storedModelOverrideSource,
-            subagentSpawnLineage: (sessionEntry?.spawnDepth ?? 0) > 0,
-            hasAutoFallbackProvenance: hasExplicitRunOverride
-              ? false
-              : hasStoredAutoFallbackProvenance,
-          }));
+      const resolveFallbackPolicy = (
+        selectedModel: { provider: string; model: string },
+        switched = false,
+      ) =>
+        resolveModelFallbackAvailability({
+          cfg,
+          agentId: sessionAgentId,
+          sessionKey,
+          selectedModel,
+          modelSelectionLocked: isModelSelectionLocked(sessionEntry),
+          modelFallbacksOverride: params.opts.modelFallbacksOverride,
+          hasSessionModelOverride:
+            switched ||
+            hasExplicitRunOverride ||
+            Boolean(storedProviderOverride || storedModelOverride),
+          modelOverrideSource:
+            switched || hasExplicitRunOverride ? "user" : storedModelOverrideSource,
+          subagentSpawnLineage: (sessionEntry?.spawnDepth ?? 0) > 0,
+          hasAutoFallbackProvenance:
+            !switched &&
+            liveSwitchRetries === 0 &&
+            (!hasExplicitRunOverride ||
+              params.prepared.commandRuntimeContext?.nativeSubagentLaunch) &&
+            hasStoredAutoFallbackProvenance,
+        });
 
+      const modelFallbackAvailability = resolveFallbackPolicy({ provider, model });
       const fallbackRuntimeState: { originRuntime?: "cli" | "embedded" } = {};
       attemptMediaTaskIds = liveSwitchMediaTaskIds;
       const fallbackResult = await runEmbeddedAgentEntry<AgentAttemptResult>({
@@ -357,12 +373,14 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
               : sessionEntryForAttempt,
           requestedRouteResolution: params.modelSelection.requestedRouteResolution,
           agentDir,
-          fallbacksOverride: effectiveFallbacksOverride,
+          fallbacksOverride: modelFallbackOverrideFromAvailability(modelFallbackAvailability),
+          modelFallbackAvailability,
+          resolveLiveSwitchFallbackPolicy: (selection) => resolveFallbackPolicy(selection, true),
           cyberAccessProgram: sessionEntryForAttempt?.cyberAccessProgram,
           resolveConfiguredAuthProfileId,
           pinnedHarnessId: resolveSessionPinnedHarnessId(sessionEntryForAttempt),
           userLockedAuthProfileId:
-            resolveSessionAuthProfileOverrideSource(sessionEntryForAttempt) === "user"
+            resolveCollapsedSessionAuthPinSource(sessionEntryForAttempt) === "user"
               ? sessionEntryForAttempt?.authProfileOverride
               : undefined,
           ...modelManifestContext,
@@ -423,7 +441,13 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
             }),
           resolveAuthProfileId: (candidateProvider, candidateModel, configuredFallbackProfileId) =>
             resolveCommandAuthProfileSelection({
-              sessionEntry: resolveAttemptSessionEntry(candidateProvider, candidateModel),
+              ...resolveAttemptAuthContext(candidateProvider, candidateModel),
+              authProfileCredential: params.modelSelection.authProfileCredential,
+              providerOverride: candidateProvider,
+              modelOverride: candidateModel,
+              cfg,
+              workspaceDir,
+              metadataSnapshot: manifestMetadataSnapshot,
               configuredAuthProfileId:
                 configuredFallbackProfileId ??
                 resolveConfiguredAuthProfileId(candidateProvider, candidateModel),
@@ -488,7 +512,7 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
             autoFallbackPrimaryProbe &&
             providerOverride === autoFallbackPrimaryProbe.provider &&
             modelOverride === autoFallbackPrimaryProbe.model;
-          const attemptSessionEntry = resolveAttemptSessionEntry(providerOverride, modelOverride);
+          const attemptAuthContext = resolveAttemptAuthContext(providerOverride, modelOverride);
           if (isAutoFallbackPrimaryProbeCandidate) {
             markAutoFallbackPrimaryProbe({ probe: autoFallbackPrimaryProbe, sessionKey });
           }
@@ -524,7 +548,7 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
               modelFallbacksOverride: runOptions.modelFallbacksOverride,
               originalProvider: provider,
               cfg,
-              sessionEntry: attemptSessionEntry,
+              sessionEntry: attemptAuthContext.sessionEntry,
               sessionId: attemptSessionTarget?.sessionId ?? sessionId,
               sessionKey,
               ...(attemptSessionTarget ? { sessionTarget: attemptSessionTarget } : {}),
@@ -554,7 +578,8 @@ export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptPar
               skillsSnapshot,
               resolvedVerboseLevel,
               agentDir,
-              authProfileProvider: providerForAuthProfileValidation,
+              authProfileProvider: attemptAuthContext.authProfileProvider,
+              authProfileCredential: params.modelSelection.authProfileCredential,
               sessionStore: params.suppressVisibleSessionEffects ? undefined : sessionStore,
               storePath: params.suppressVisibleSessionEffects ? undefined : storePath,
               pluginsEnabled,

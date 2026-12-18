@@ -168,6 +168,17 @@ export async function runAgentFallbackCandidates(params: AgentFallbackCycleParam
       },
       selection: {
         ...buildRunEntrySelection(selection, turn.followupRun.run),
+        resolveLiveSwitchFallbackPolicy: (selectedModel) =>
+          resolveModelFallbackOptions(
+            {
+              ...params.effectiveRun,
+              ...selectedModel,
+              hasSessionModelOverride: true,
+              modelOverrideSource: "user",
+              hasAutoFallbackProvenance: false,
+            },
+            params.runtimeConfig,
+          ).modelFallbackAvailability,
         sessionEntry: turn.getActiveSessionEntry(),
         pinnedHarnessId,
       },
@@ -191,11 +202,14 @@ export async function runAgentFallbackCandidates(params: AgentFallbackCycleParam
           run: (prepare) => params.timing.measure("fallback_prepare_harness", prepare),
         },
         resolveRuntimeOverride,
-        resolveAuthProfileId: (provider, model) =>
+        resolveAuthProfileId: (provider, model, configuredAuthProfileId) =>
           resolveRunAuthProfile(
-            resolveFallbackCandidateRun(params.effectiveRun, provider, model),
+            resolveFallbackCandidateRun(params.effectiveRun, provider, model, {
+              configuredAuthProfileId,
+              config: params.runtimeConfig,
+            }),
             provider,
-            { config: params.runtimeConfig },
+            { config: params.runtimeConfig, model },
           ).authProfileId,
       },
       behavior: {
@@ -245,7 +259,10 @@ export async function runAgentFallbackCandidates(params: AgentFallbackCycleParam
         params.state.attemptedRuntimeProvider = provider;
         params.state.attemptedRuntimeModel = model;
         const useCliExecution = runOptions.route.kind === "cli";
-        const candidateRun = resolveFallbackCandidateRun(params.effectiveRun, provider, model);
+        const candidateRun = resolveFallbackCandidateRun(params.effectiveRun, provider, model, {
+          configuredAuthProfileId: runOptions.authProfileId,
+          config: params.runtimeConfig,
+        });
         bindSourceReplyDeliveryRuntime(candidateRun, sourceReplyDeliveryRuntime);
         const candidateSourceReplyDeliveryMode =
           sourceReplyDeliveryModeOrigin === "runtime_default" && useCliExecution
