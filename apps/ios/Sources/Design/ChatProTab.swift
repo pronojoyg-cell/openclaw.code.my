@@ -363,7 +363,8 @@ struct ChatProTab: View {
             stored: self.endPullShortcut,
             isMainChat: self.isMainChat,
             hasInfoPage: self.canOpenInfo,
-            canStartNewChat: self.viewModel?.isNewChatDraft == false && !self.areSessionActionsDisabled)
+            canStartNewChat: self.viewModel?.isNewChatDraft == false && !self.areSessionActionsDisabled &&
+                self.appModel.canStartNewChat)
         switch shortcut {
         case .sessions:
             return sessions
@@ -458,9 +459,19 @@ struct ChatProTab: View {
         if let viewModel {
             let owner = self.appModel.chatPresentation
             let presentationID = owner.presentationID
+            let allowsComposer = (self.gatewayConnected || self.canQueueOffline) &&
+                (!viewModel.isNewChatDraft || self.appModel.isSelectableChatDraft(sessionKey: viewModel.sessionKey))
             OpenClawChatView(
                 viewModel: viewModel,
                 resolveComposerModel: owner.composerModelResolver(),
+                startQuotedNewChat: { excerpt in
+                    owner.startQuotedNewChat(
+                        in: viewModel,
+                        quoting: excerpt,
+                        appModel: self.appModel,
+                        focusReplacementComposer: UIDevice.current.userInterfaceIdiom == .phone)
+                },
+                canStartQuotedNewChat: self.appModel.canStartNewChat,
                 loadsOnAppear: false,
                 drawsBackground: true,
                 showsSessionSwitcher: false,
@@ -474,8 +485,8 @@ struct ChatProTab: View {
                 // Narrow layouts drop the avatar column, as the web chat does at phone widths.
                 showsAssistantAvatars: self.horizontalSizeClass != .compact,
                 composerChrome: .clean,
-                isComposerEnabled: self.gatewayConnected || self.canQueueOffline,
-                isAttachmentInputEnabled: self.gatewayConnected || self.canQueueOffline,
+                isComposerEnabled: allowsComposer,
+                isAttachmentInputEnabled: allowsComposer,
                 messagePlaceholder: self.messagePlaceholder,
                 showsEmptyStateNotice: false,
                 showsTurnRecap: false,
@@ -603,7 +614,7 @@ struct ChatProTab: View {
                         get: { self.currentAgentID },
                         set: { agentID in
                             guard agentID != self.currentAgentID else { return }
-                            viewModel.startNewChatDraft(agentID: agentID)
+                            self.appModel.startNewChatDraft(in: viewModel, selecting: agentID)
                         })) {
                             ForEach(agents, id: \.id) { agent in
                                 AgentMenuLabel(agent: agent)
