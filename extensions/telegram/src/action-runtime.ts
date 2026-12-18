@@ -35,6 +35,7 @@ import {
   readTelegramThreadId,
   readTelegramTopicEditThreadId,
   readTelegramThreadControlTarget,
+  assertTelegramTopicDeleteConfirmation,
 } from "./action-params.js";
 import {
   appendTelegramDroppedControlFallback,
@@ -64,6 +65,7 @@ import { resolveTelegramRichMessages } from "./rich-messages-config.js";
 import {
   createForumTopicTelegram,
   controlForumTopicTelegram,
+  deleteForumTopicTelegram,
   deleteMessageTelegram,
   editForumTopicTelegram,
   editMessageReplyMarkupTelegram,
@@ -77,6 +79,7 @@ import {
 import { TELEGRAM_SUPPORTED_REACTION_EMOJI_LIST } from "./status-reaction-variants.js";
 import { getCacheStats, searchStickers } from "./sticker-cache.js";
 import { normalizeTelegramOutboundTarget } from "./targets.js";
+import { resolveTelegramBotUserIdFromToken } from "./token-fingerprint.js";
 import { resolveTelegramToken } from "./token.js";
 import { formatTelegramDeliveryTarget } from "./topic-conversation.js";
 
@@ -727,6 +730,29 @@ export async function handleTelegramAction(
     return jsonResult(
       await controlForumTopicTelegram(action, target, { ...apiOptions, token: requireToken() }),
     );
+  }
+
+  if (action === "thread-delete") {
+    if (
+      options?.conversationReadOrigin !== "direct-operator" ||
+      !options.gatewayClientScopes?.includes("operator.admin")
+    ) {
+      throw new Error("Deleting a Telegram topic requires a direct administrator command.");
+    }
+    if (!accountId || !isActionEnabled("deleteForumTopic", false)) {
+      throw new Error(
+        "Select a Telegram account and enable actions.deleteForumTopic before deleting a topic.",
+      );
+    }
+    const target = readTelegramThreadControlTarget(params, action);
+    const token = requireToken();
+    assertTelegramTopicDeleteConfirmation(
+      params,
+      accountId,
+      target,
+      resolveTelegramBotUserIdFromToken(token),
+    );
+    return jsonResult(await deleteForumTopicTelegram(target, { ...apiOptions, accountId, token }));
   }
 
   if (action === "createForumTopic" || action === "editForumTopic") {

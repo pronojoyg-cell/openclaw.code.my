@@ -277,6 +277,7 @@ describe("runMessageAction plugin dispatch", () => {
           | "poll"
           | "thread-close"
           | "thread-reopen"
+          | "thread-delete"
           | "sticker"
           | "topic-create"
           | "topic-edit",
@@ -480,6 +481,7 @@ describe("runMessageAction plugin dispatch", () => {
       expect.soft(await select("send", "telegram:-1001:topic:88")).toBe("releases");
       expect.soft(await select("thread-close", "-1001", { messageThreadId: 88 })).toBe("releases");
       expect.soft(await select("thread-reopen", "-1001", { message_thread_id: 77 })).toBe("builds");
+      expect.soft(await select("thread-delete", "-1001", { message_thread_id: 77 })).toBe("builds");
       expect.soft(await select("topic-edit", "-1001", { messageThreadId: 88 })).toBe("releases");
       expect.soft(await select("topic-create", "-1001", { chatId: -1002 })).toBe("builds");
       for (const nativeChat of [{ chatId: "-1002" }, { chat_id: -1002 }]) {

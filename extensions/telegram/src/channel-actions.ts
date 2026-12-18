@@ -1,3 +1,4 @@
+import { normalizeOptionalAccountId } from "openclaw/plugin-sdk/account-id";
 import {
   createUnionActionGate,
   listTokenSourcedAccounts,
@@ -29,6 +30,7 @@ import {
 import {
   readTelegramMessageEffectId,
   readTelegramThreadControlTarget,
+  assertTelegramTopicDeleteConfirmation,
   resolveTelegramChatIdDeliveryTarget,
   TELEGRAM_FORUM_TOPIC_ICON_COLORS,
 } from "./action-params.js";
@@ -144,6 +146,10 @@ const threadActions = {
 
 export const telegramMessageActions: ChannelMessageActionAdapter = {
   threadActions,
+  describeOperatorThreadActions: (params) =>
+    resolveTelegramActionDiscovery(params)?.isEnabled("deleteForumTopic", false)
+      ? ["thread-delete"]
+      : [],
   describeMessageTool: ({ cfg, accountId }) => {
     const discovery = resolveTelegramActionDiscovery({ cfg, accountId });
     if (!discovery) {
@@ -321,6 +327,17 @@ export const telegramMessageActions: ChannelMessageActionAdapter = {
     };
   },
   resolveCliActionRequest: ({ action, args }) => {
+    if (action === "thread-delete") {
+      const target = readTelegramThreadControlTarget(args, action);
+      const account = normalizeOptionalAccountId(readStringParam(args, "account"));
+      if (!account) {
+        throw new Error("Select --account before deleting a Telegram topic.");
+      }
+      if (!args.dryRun && target.chatId.startsWith("-")) {
+        assertTelegramTopicDeleteConfirmation(args, account, target);
+      }
+      return { action, args: { ...args, account } };
+    }
     if (action === threadActions.list) {
       if (args.guildId || args.channelId || args.includeArchived || args.before) {
         throw new Error(

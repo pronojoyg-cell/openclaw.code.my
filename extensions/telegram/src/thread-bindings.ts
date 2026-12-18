@@ -21,6 +21,8 @@ import { loadTelegramSendModule } from "./send-runtime.js";
 import {
   loadBindingsFromStore,
   persistBindingMutation,
+  removeDeletedTopicBinding,
+  selectStoredTelegramBindings,
   updateStoredBindingSync,
 } from "./thread-bindings-persistence.js";
 import { reconcileTelegramAcpBindingsOnStartup } from "./thread-bindings-reconcile.js";
@@ -36,20 +38,27 @@ import {
   pendingBindingValue,
   getThreadBindingsState,
   listBindingsForAccount,
+  selectActiveTelegramBinding,
 } from "./thread-bindings-state.js";
 import {
   normalizeMetadataForStore,
+  telegramBindingRevision,
   type TelegramThreadBindingManager,
   type TelegramThreadBindingRecord,
 } from "./thread-bindings-store.js";
-import { resolveTelegramToken } from "./token.js";
-import { buildTelegramConversationId } from "./topic-conversation.js";
+import { resolveTelegramAccountBotId, resolveTelegramToken } from "./token.js";
+import {
+  buildTelegramConversationId,
+  parseTelegramTopicConversation,
+  telegramTargetForAccount,
+} from "./topic-conversation.js";
 
 const DEFAULT_THREAD_BINDING_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_THREAD_BINDING_MAX_AGE_MS = 0;
 const THREAD_BINDINGS_SWEEP_INTERVAL_MS = 60_000;
 type TelegramThreadBindingManagerParams = {
   cfg: OpenClawConfig;
+  explicitBotUserId?: number;
   accountId?: string;
   persist?: boolean;
   idleTimeoutMs?: number;
@@ -88,6 +97,10 @@ async function initializeThreadBindingManager(
 
   const runtime = getTelegramRuntime();
   const persist = params.persist ?? true;
+  const explicitOwner =
+    params.explicitBotUserId !== undefined ? { botUserId: params.explicitBotUserId } : undefined;
+  const currentBotUserId = () =>
+    params.explicitBotUserId ?? resolveTelegramAccountBotId(params.cfg, accountId, "strict");
   const idleTimeoutMs = resolveNonNegativeIntegerOption(
     params.idleTimeoutMs,
     DEFAULT_THREAD_BINDING_IDLE_TIMEOUT_MS,
@@ -138,6 +151,9 @@ async function initializeThreadBindingManager(
     return conversationId ? captureBindingMutation(manager, runtime, conversationId) : undefined;
   };
 
+  const activeBinding = (binding: TelegramThreadBindingRecord | undefined) =>
+    selectActiveTelegramBinding(params.cfg, binding, explicitOwner);
+  const activeBindings = () => listBindingsForAccount(accountId, params.cfg, explicitOwner);
   const manager: TelegramThreadBindingManager = {
     accountId,
     shouldPersistMutations: () => persist,
@@ -148,28 +164,24 @@ async function initializeThreadBindingManager(
       if (!conversationId) {
         return undefined;
       }
-      return getThreadBindingsState().bindingsByAccountConversation.get(
-        resolveBindingKey({
-          accountId,
-          conversationId,
-        }),
+      const binding = getThreadBindingsState().bindingsByAccountConversation.get(
+        resolveBindingKey({ accountId, conversationId }),
       );
+      return activeBinding(binding);
     },
     listBySessionKey: (targetSessionKeyRaw) => {
       const targetSessionKey = targetSessionKeyRaw.trim();
       if (!targetSessionKey) {
         return [];
       }
-      return listBindingsForAccount(accountId).filter(
-        (entry) => entry.targetSessionKey === targetSessionKey,
-      );
+      return activeBindings().filter((entry) => entry.targetSessionKey === targetSessionKey);
     },
-    listBindings: () => listBindingsForAccount(accountId),
+    listBindings: activeBindings,
     touchConversation: (conversationIdRaw, at) => {
       const activityAt = at ?? Date.now();
       return mutate(async () => {
         const mutation = captureConversationMutation(conversationIdRaw);
-        if (!mutation?.previous) {
+        if (!mutation?.previous || !activeBinding(mutation.previous)) {
           return null;
         }
         const existingLocal = mutation.previous;
@@ -185,16 +197,23 @@ async function initializeThreadBindingManager(
         return nextRecord;
       });
     },
-    unbindConversation: ({ conversationId: conversationIdRaw, throwOnPersistError }) =>
+    unbindConversation: ({ conversationId: conversationIdRaw, expected, throwOnPersistError }) =>
       mutate(async () => {
         const mutation = captureConversationMutation(conversationIdRaw);
-        if (!mutation?.previous) {
+        // A queued touch replaces the object without replacing the binding.
+        if (
+          !mutation?.previous ||
+          (!expected && !activeBinding(mutation.previous)) ||
+          (expected &&
+            telegramBindingRevision(mutation.previous) !== telegramBindingRevision(expected))
+        ) {
           return null;
         }
         const removed = mutation.previous;
         await mutation.commit(removed, {
           remove: true,
           reason: "unbind-conversation",
+          onlyIfUnchanged: Boolean(expected),
           throwOnError: throwOnPersistError,
         });
         return removed;
@@ -298,8 +317,23 @@ async function initializeThreadBindingManager(
         conversation: { ...input.conversation },
         metadata: normalizeMetadataForStore(input.metadata) ?? {},
       };
+      const address =
+        prepared.placement !== "child" && prepared.conversation.channel === "telegram"
+          ? telegramTargetForAccount(prepared.conversation.conversationId, accountId)
+          : undefined;
+      const privateTopic =
+        address &&
+        parseTelegramTopicConversation({ conversationId: address })?.thread.scope === "dm";
+      const botUserId = privateTopic ? currentBotUserId() : undefined;
       return mutate(async () => {
-        const assertCurrent = prepared.assertCurrent;
+        const assertCurrent = () => {
+          prepared.assertCurrent?.();
+          if (privateTopic && (!botUserId || botUserId !== currentBotUserId())) {
+            throw new Error(
+              "Telegram bot unavailable or changed. Check the account and retry binding.",
+            );
+          }
+        };
         if (prepared.conversation.channel !== "telegram") {
           return null;
         }
@@ -308,6 +342,7 @@ async function initializeThreadBindingManager(
           return null;
         }
         const placement = prepared.placement === "child" ? "child" : "current";
+        assertCurrent();
         const metadata = { ...prepared.metadata };
         const existingBinding =
           placement === "current"
@@ -327,11 +362,11 @@ async function initializeThreadBindingManager(
           channel: "Telegram",
           assertCurrent: () => {
             assertManagerCurrent();
-            assertCurrent?.();
+            assertCurrent();
           },
         });
         assertManagerCurrent();
-        assertCurrent?.();
+        assertCurrent();
         let conversationId: string | undefined;
         let nativeTopicCreated = false;
 
@@ -365,7 +400,7 @@ async function initializeThreadBindingManager(
               cfg: params.cfg,
               token: tokenResolution.token,
               accountId,
-              ...(assertCurrent ? { assertPlatformSendAuthorized: assertCurrent } : {}),
+              assertPlatformSendAuthorized: assertCurrent,
             });
             conversationId = buildTelegramConversationId({
               chatId: result.chatId,
@@ -388,7 +423,7 @@ async function initializeThreadBindingManager(
         const mutation = captureBindingMutation(manager, runtime, conversationId);
         const record = fromSessionBindingInput({
           accountId,
-          existing: mutation.previous,
+          existing: selectActiveTelegramBinding(params.cfg, mutation.previous, { botUserId }),
           input: {
             targetSessionKey,
             targetKind,
@@ -396,8 +431,11 @@ async function initializeThreadBindingManager(
             metadata,
           },
         });
+        if (botUserId) {
+          record.botUserId = botUserId;
+        }
         if (!nativeTopicCreated) {
-          assertCurrent?.();
+          assertCurrent();
         }
         mutation.prepare(record);
         const committed =
@@ -412,7 +450,7 @@ async function initializeThreadBindingManager(
             assertCurrent: () => {
               mutation.assertCurrent();
               if (!nativeTopicCreated) {
-                assertCurrent?.();
+                assertCurrent();
               }
             },
           }));
@@ -518,6 +556,71 @@ async function initializeThreadBindingManager(
   return manager;
 }
 
+async function topicBindingsAt(accountId: string, conversationId: string) {
+  const matches = (binding: TelegramThreadBindingRecord) => {
+    const address = telegramTargetForAccount(binding.conversationId, accountId);
+    return (
+      address !== undefined &&
+      parseTelegramTopicConversation({ conversationId: address })?.canonicalConversationId ===
+        conversationId
+    );
+  };
+  const runtime = getTelegramRuntime();
+  const manager = getTelegramThreadBindingManager(accountId);
+  const stored = await selectStoredTelegramBindings(runtime, accountId, matches);
+  const live = manager ? listBindingsForAccount(accountId).filter(matches) : [];
+  return { runtime, manager, stored, live };
+}
+
+export function observeTelegramTopicBindings(
+  accountId: string,
+  conversationId: string,
+  botUserId?: number,
+) {
+  return queueBindingWork(accountId, async () => {
+    const { stored, live } = await topicBindingsAt(accountId, conversationId);
+    const owned = [...stored, ...live].filter(
+      (binding) => botUserId && binding.botUserId === botUserId,
+    );
+    return [...new Set(owned.map(telegramBindingRevision))];
+  });
+}
+
+export async function unbindDeletedTelegramTopic(
+  accountId: string,
+  conversationId: string,
+  revisions?: string[],
+) {
+  const captured = revisions && new Set(revisions);
+  const matches = (binding: TelegramThreadBindingRecord) =>
+    !captured || captured.has(telegramBindingRevision(binding));
+  const active = await queueBindingWork(accountId, async () => {
+    const { manager, runtime, stored, live } = await topicBindingsAt(accountId, conversationId);
+    const selected = live.filter(matches);
+    const owned = new Set(
+      manager?.shouldPersistMutations() ? selected.map(telegramBindingRevision) : [],
+    );
+    for (const row of stored) {
+      if (matches(row) && !owned.has(telegramBindingRevision(row))) {
+        await removeDeletedTopicBinding(runtime, row);
+      }
+    }
+    const retainedBinding =
+      captured !== undefined && [...live, ...stored].some((row) => !row.botUserId);
+    return { manager, live: selected, retainedBinding };
+  });
+  for (const expected of active.live) {
+    await active.manager?.unbindConversation({
+      conversationId: expected.conversationId,
+      expected,
+      reason: "topic-deleted",
+      sendFarewell: false,
+      throwOnPersistError: true,
+    });
+  }
+  return active.retainedBinding;
+}
+
 export function getTelegramThreadBindingManager(
   accountId?: string,
 ): TelegramThreadBindingManager | null {
@@ -537,11 +640,13 @@ async function updateTelegramBindingsBySessionKey(params: {
   }
   const now = params.update ? Date.now() : 0;
   const updated: TelegramThreadBindingRecord[] = [];
-  const candidates = params.update
-    ? params.manager.listBySessionKey(targetSessionKey)
-    : listBindingsForAccount(params.manager.accountId);
+  // A session can end while its bot is inactive. Remove its bindings too, or
+  // switching back revives a dead route. Timeout changes only affect the active bot.
+  const candidates = params.mutationOptions.remove
+    ? listBindingsForAccount(params.manager.accountId)
+    : params.manager.listBySessionKey(targetSessionKey);
   for (const entry of candidates) {
-    if (!params.update && entry.targetSessionKey !== targetSessionKey) {
+    if (entry.targetSessionKey !== targetSessionKey) {
       continue;
     }
     const mutation = captureBindingMutation(params.manager, params.runtime, entry.conversationId);

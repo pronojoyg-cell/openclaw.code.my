@@ -1,11 +1,136 @@
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { sha256Hex } from "openclaw/plugin-sdk/node-crypto-runtime";
 import { getTelegramRuntime } from "./runtime.js";
+import { resolveTelegramAccountBotId } from "./token.js";
+
+export type TelegramTopicCacheObservation = {
+  cacheId: string;
+  privateTopic?: { stored: string | null; memory: string | null };
+};
+
+export type TelegramTopicCleanup = {
+  cache: TelegramTopicCacheObservation[];
+  bindings?: string[];
+};
+
+type TopicProgress =
+  | true
+  | { displayUntil: number }
+  | { cleanup: TelegramTopicCleanup }
+  | { retainedBinding: true };
 
 export function openTelegramTopicProgress(assertCurrent?: () => void) {
-  return getTelegramRuntime().state.openKeyedStoreV2<true | { displayUntil: number }>(
+  return getTelegramRuntime().state.openKeyedStoreV2<TopicProgress>(
     {
       namespace: "telegram.topic-discovery",
       retention: "retained",
     },
     assertCurrent && { assertCurrent },
   );
+}
+
+function deletionPrefix(accountId: string, chatId: string, botUserId?: number) {
+  const chat = `deleted.${sha256Hex(JSON.stringify([accountId, chatId]))}.`;
+  // Visibility is bot-specific. A pending cleanup from any bot on this
+  // account can also retire a matching pre-upgrade cache revision.
+  return chatId.startsWith("-") || !botUserId ? chat : `${chat}${botUserId}.`;
+}
+
+export function telegramTopicDeletionKey(
+  accountId: string,
+  chatId: string,
+  threadId: number,
+  botUserId?: number,
+) {
+  if (!chatId.startsWith("-") && !botUserId) {
+    throw new Error("Check the configured bot account before deleting a private topic.");
+  }
+  return deletionPrefix(accountId, chatId, botUserId) + String(threadId);
+}
+
+export async function readTelegramTopicDeletions(
+  keys: readonly string[],
+  assertCurrent?: () => void,
+) {
+  const deleted = new Set<string>();
+  if (keys.length === 0) {
+    return deleted;
+  }
+  const store = openTelegramTopicProgress(assertCurrent);
+  const maxLookupKeys = 10_000;
+  for (let offset = 0; offset < keys.length; offset += maxLookupKeys) {
+    const batch = keys.slice(offset, offset + maxLookupKeys);
+    const rows = await store.lookupMany(batch);
+    for (const [index, row] of rows.entries()) {
+      if (!row.ok) {
+        throw row.error;
+      }
+      if (
+        row.value === true ||
+        (row.value && ("cleanup" in row.value || "retainedBinding" in row.value))
+      ) {
+        deleted.add(batch[index]!);
+      }
+    }
+  }
+  return deleted;
+}
+
+export async function readDeletedTelegramTopics(
+  accountId: string,
+  chatId: string,
+  cfg: OpenClawConfig,
+  owner?: { botUserId?: number },
+) {
+  const ids = new Set<number>();
+  const direct = !chatId.startsWith("-");
+  const botUserId = direct
+    ? (owner ?? { botUserId: resolveTelegramAccountBotId(cfg, accountId, "inspect") }).botUserId
+    : undefined;
+  if (direct && !botUserId) {
+    return ids;
+  }
+  const prefix = deletionPrefix(accountId, chatId, botUserId);
+  for await (const { key } of deletionEntries(prefix)) {
+    ids.add(Number(key.slice(prefix.length)));
+  }
+  return ids;
+}
+
+export async function* pendingTelegramTopicRetirements(
+  accountId: string,
+  chatId: string,
+  cacheId: string,
+) {
+  for await (const { key, value } of deletionEntries(deletionPrefix(accountId, chatId))) {
+    if (value === true || !("cleanup" in value)) {
+      continue;
+    }
+    for (const saved of value.cleanup.cache) {
+      if (saved.cacheId === cacheId && saved.privateTopic) {
+        yield { threadId: key.slice(key.lastIndexOf(".") + 1), ...saved.privateTopic };
+      }
+    }
+  }
+}
+
+async function* deletionEntries(prefix: string) {
+  const store = openTelegramTopicProgress();
+  let cursor = prefix;
+  const limit = 256;
+  for (;;) {
+    const page = await store.entriesInKeyRange({
+      keyStartInclusive: cursor,
+      keyEndExclusive: prefix + "~",
+      exclusiveStart: true,
+      limit,
+    });
+    for (const entry of page) {
+      cursor = entry.key;
+      yield entry;
+    }
+    if (page.length < limit) {
+      return;
+    }
+  }
 }
