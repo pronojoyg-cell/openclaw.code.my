@@ -16,6 +16,7 @@ import { emptyRecord, type StoredClaw } from "./claw-store.js";
 import {
   completeClientRecovery,
   prepareClientRecovery,
+  type EnrollmentSelection,
   type RecoveryAuthority,
 } from "./client-recovery.js";
 import type {
@@ -531,7 +532,7 @@ export function createClientRecoveryOperations(owner: {
     prepare(
       connection: object,
       pair: BrowserDeviceKeys,
-      { peerKey, method }: Pick<ClientRecoveryRequest, "peerKey" | "method">,
+      { peerKey, method, askOwner }: EnrollmentSelection,
     ) {
       const keys = { ed25519: pair.ed25519, mlDsa87: pair.mlDsa87 };
       return serialize(async () => {
@@ -562,7 +563,7 @@ export function createClientRecoveryOperations(owner: {
         const pending = prepareClientRecovery(
           readAttempt(trust, connection, subject).authority,
           keys,
-          { peerKey, method },
+          { peerKey, method, askOwner },
         );
         if (!pending) {
           return null;
@@ -654,12 +655,7 @@ export function createClientRecoveryOperations(owner: {
               scopeDigest: request.scopeDigest,
               operationId,
               enrolledAtMs: Date.now(),
-              ...(request.role === "member"
-                ? {
-                    approvedBy:
-                      approval?.approvedBy ?? (request.method === "kit" ? "kit" : "owner"),
-                  }
-                : {}),
+              approvedBy: approval?.approvedBy ?? (request.method === "kit" ? "kit" : "owner"),
             };
             const subjects = trust.subjects.map((s) =>
               s === subject ? { ...s, devices: [...s.devices, device] } : s,
