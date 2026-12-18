@@ -53,6 +53,7 @@ import {
   type InternalFollowupRun,
   type QueuedFollowupReplyBatch,
 } from "./queue/types.js";
+import { bindQueuedReplyCompletionIdentity } from "./queued-reply-completion.js";
 import { prepareReplyAgentTurn } from "./reply-agent-turn-preparation.js";
 import { bindReplyOperationTyping } from "./reply-run-typing.js";
 import { runWithReplyOperationLifecycleAdmission } from "./reply-turn-admission-lifecycle.js";
@@ -112,7 +113,10 @@ function resolveFollowupCompletion(
       ...(classification === "timeout" ? { errorKind: "timeout" } : {}),
     };
   }
-  return { kind: "completed", ...stopReason };
+  return bindQueuedReplyCompletionIdentity(
+    { kind: "completed", ...stopReason },
+    meta?.agentMeta?.terminalReceipt,
+  );
 }
 
 export function createFollowupTyping(
@@ -349,7 +353,7 @@ export function createFollowupRunner(
         decision.kind === "suppress" &&
         (decision.reason === "silent" || decision.reason === "message-tool-only")
       ) {
-        completion = { ...completion, allowCanvasOnly: true };
+        completion.allowCanvasOnly = true;
       }
       const delivery = await deliverFollowupDecision({
         decision,
