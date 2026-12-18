@@ -182,6 +182,7 @@ const GatewayConfigObjectSchema = z
             customPlugins: z.boolean().optional(),
             templates: z.boolean().optional(),
             chatBubbles: z.boolean().optional(),
+            audioRecordings: z.boolean().optional(),
             composerPredictions: z
               .strictObject({
                 enabled: z.boolean().optional(),

@@ -2,6 +2,7 @@
 
 import { flush, onSettled } from "solid-js";
 import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { createApplicationConfigCapability } from "../../../app/config.ts";
 import { installDialogPolyfill } from "../../../test-helpers/modal-dialog.ts";
 import { cleanupSolid } from "../../../test-helpers/mount-solid.ts";
 import { mountSolid } from "../../../test-helpers/solid-render.tsx";
@@ -99,10 +100,16 @@ it.each(
       maxBatchBytes: 2048,
     });
     onTestFinished(draft.dispose);
-    const props = { ...draft.props, imagesOnly };
+    const config = createApplicationConfigCapability({ resourceBasePath: "" });
+    const props = {
+      ...draft.props,
+      imagesOnly,
+      uploadConfig: { ...config, current: { ...config.current, audioRecordingsEnabled: true } },
+    };
     mountInputs(props, undefined, true);
     const kind = iosSafari ? "file" : imagesOnly ? "photo" : "media";
     await waitForSolid(() => expect(host.querySelector(`[data-value="${kind}"]`)).not.toBeNull());
+    expect(Boolean(host.querySelector('[data-value="audio"]'))).toBe(!imagesOnly);
     const action = host.querySelector<HTMLButtonElement>(`[data-value="${kind}"]`)!;
     if (iosSafari) {
       expect(
