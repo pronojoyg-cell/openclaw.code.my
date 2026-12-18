@@ -13,6 +13,33 @@ sidebarTitle: "Tool policy"
 Tool-side hooks: parameter rewrites, blocks, approvals, exec environment
 contributions, and transcript persistence. Part of the [Plugin hooks](/plugins/hooks) guide.
 
+## Tool Search placement
+
+The embedded runner calls `before_tool_search` when choosing automatic direct
+schemas for a fresh [Tool Search](/tools/tool-search) listing. Return a subset
+of the offered names to keep those tools searchable and callable on demand.
+
+```typescript
+api.on("before_tool_search", ({ toolNames }, ctx) => {
+  if (ctx.agentId === "research" && toolNames.includes("maps__directions")) {
+    return { defer: ["maps__directions"] };
+  }
+});
+```
+
+Use `ctx.agentId` to select a policy. For example, a second plugin can return
+`{ protect: ["maps__directions"] }` for a route planner. Protection takes
+precedence over deferral by any handler, regardless of registration order.
+Both lists accept only exact names from the offered set. Protection cannot
+promote a search-only tool or grant access.
+
+Return nothing for agents you only observe. Plugins can use `after_tool_call`
+for tool outcomes, `llm_output` for reported token usage and `agent_end` for
+run duration when available. Those hooks use their own access requirements.
+Existing session listings, explicit placement and tool permissions stay
+unchanged. The placement hook requires prompt modification permission and
+receives no conversation text.
+
 ## Tool call policy
 
 `before_tool_call` receives:
