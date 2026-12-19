@@ -405,6 +405,7 @@ type EnsureAgentWorkspaceParams = {
   guard?: WorkspaceStateGuard;
   skipOptionalBootstrapFiles?: string[];
   provisioning?: "standard" | "runtime-managed-implicit";
+  onCreated?: () => void;
 };
 
 type EnsuredAgentWorkspace = {
@@ -516,7 +517,9 @@ async function ensureAgentWorkspaceOwned(
     return { dir, bootstrapPending: false };
   }
   if (params?.provisioning === "runtime-managed-implicit") {
-    await runWorkspaceFilesystemOperation({ kind: "mkdir", dir }, guard);
+    if (await runWorkspaceFilesystemOperation({ kind: "mkdir", dir }, guard)) {
+      params.onCreated?.();
+    }
     assertHost?.();
     return { dir, bootstrapPending: false };
   }
@@ -535,7 +538,9 @@ async function ensureAgentWorkspaceOwned(
   }
 
   if (!expiryEvidence.root[1]?.isDirectory) {
-    await runWorkspaceFilesystemOperation({ kind: "mkdir", dir }, guard);
+    if (await runWorkspaceFilesystemOperation({ kind: "mkdir", dir }, guard)) {
+      params.onCreated?.();
+    }
   }
   assertHost?.();
   expiryEvidence = await captureWorkspaceFilesystemEvidence(dir, !recentAttestation);

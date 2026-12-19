@@ -102,7 +102,12 @@ export type GatewaySessionCommitResult =
       resolved: { modelProvider?: string; model?: string };
       resetExisting: boolean;
     }
-  | { ok: false; error: ErrorShape; initializationNotCommitted?: true };
+  | {
+      ok: false;
+      error: ErrorShape;
+      initializationNotCommitted?: true;
+      existingSessionConflict?: true;
+    };
 
 export type CreateGatewaySessionResult =
   | (Extract<GatewaySessionCommitResult, { ok: true }> & {

@@ -120,7 +120,10 @@ type CreateAgentParams = {
   assertBeforePublish?: () => void;
   restorePaths?: readonly string[];
   assertIdentityInputAllowed?: () => void;
-  prepareConfigCommit?: (config: OpenClawConfig) => Promise<ConfigCommitReceipt | void>;
+  prepareConfigCommit?: (
+    config: OpenClawConfig,
+    context?: { workspaceCreated?: boolean; workspaceDir?: string },
+  ) => Promise<ConfigCommitReceipt | void>;
   deferInitialization?: true;
   onCommitted?: (result: CreateAgentSuccess & { config: OpenClawConfig }) => void;
   proactiveCadenceMs?: number;
@@ -550,8 +553,12 @@ export async function createAgent(params: CreateAgentParams): Promise<CreateAgen
             throw new UnfinishedRoleBootstrapError();
           }
           beforePersistentApply();
+          let workspaceCreated = false;
           const workspace = await ensureAgentWorkspace({
             dir: workspaceDir,
+            onCreated: () => {
+              workspaceCreated = true;
+            },
             guard: { assertHost, recoveryHoldPredicate: recoveryHoldPredicate() },
             ensureBootstrapFiles: !skipBootstrap && !params.deferInitialization,
             purpose: params.purpose,
@@ -608,7 +615,11 @@ export async function createAgent(params: CreateAgentParams): Promise<CreateAgen
           }
           beforePersistentApply();
           await withCreationClaim(async () => {
-            configCommitReceipt = (await params.prepareConfigCommit?.(nextConfig)) ?? undefined;
+            configCommitReceipt =
+              (await params.prepareConfigCommit?.(nextConfig, {
+                workspaceCreated,
+                workspaceDir: workspace.dir,
+              })) ?? undefined;
             beforePersistentApply();
             await prepareOpenClawAgentDatabaseExecution(
               { agentId, path: resolveAuthProfileDatabasePath(agentDir) },

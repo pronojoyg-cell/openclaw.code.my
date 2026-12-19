@@ -240,7 +240,12 @@ async function createGatewaySessionInScope(
   const explicitTarget = await readRequestedSessionCreateTarget(params, agentId, explicitTargetKey);
   const initialTargetEntry = explicitTarget?.entry;
   if (params.deferInitialization && initialTargetEntry) {
-    return invalidSessionRequest("deferred initialization requires a new ordinary session");
+    return {
+      ...invalidSessionRequest("deferred initialization requires a new ordinary session"),
+      ...(initialTargetEntry.initializationPending !== true
+        ? { existingSessionConflict: true as const }
+        : {}),
+    };
   }
   const initialTargetError = validateSessionCreateTarget(
     explicitTargetKey,
@@ -413,6 +418,7 @@ async function createGatewaySessionInScope(
     | { session: CreatedGatewaySession; expectedEntry: InternalSessionEntry }
     | undefined;
   let createdNewEntry = false;
+  let existingSessionConflict = false;
   let preparedLifecycle: PreparedGatewaySessionLifecycle | undefined;
   let lifecyclePreparationCommitted = false;
   const holdParentLifecycle =
@@ -672,6 +678,13 @@ async function createGatewaySessionInScope(
           hasSpawnToolPolicy: Boolean(spawnToolPolicy),
         });
         if (freshSessionError) {
+          if (
+            params.deferInitialization &&
+            existingEntry !== undefined &&
+            existingEntry.initializationPending !== true
+          ) {
+            existingSessionConflict = true;
+          }
           return freshSessionError;
         }
         const visibility = resolveSessionCreateVisibility(
@@ -1028,9 +1041,13 @@ async function createGatewaySessionInScope(
     });
     if (!created.ok) {
       const failure = sessionCreationFailure(created);
-      return params.initialCatalogContinuation && params.atomicInitialization
-        ? { ...failure, initializationNotCommitted: true }
-        : failure;
+      return {
+        ...failure,
+        ...(params.initialCatalogContinuation && params.atomicInitialization
+          ? { initializationNotCommitted: true as const }
+          : {}),
+        ...(existingSessionConflict ? { existingSessionConflict: true as const } : {}),
+      };
     }
     onPhase?.("effects");
     createdContext = {
