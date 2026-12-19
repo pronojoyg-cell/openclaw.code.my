@@ -44,6 +44,15 @@ more than one is available, creates a separate chat for the call, and shows
 the latest speech transcripts with **Mute** and **End** controls. It does not run
 the agent or stock Codex runtime locally.
 
+Audio goes directly to the voice provider by default. To send microphone
+and reply audio through your paired Gateway, turn on **Gateway audio** in
+**Talk on Watch** between calls. This choice also applies to the **Lobster**
+complication. The Watch never switches paths on its own.
+
+To check the paired Gateway between calls, scroll to the bottom of **Talk on
+Watch** and tap **Show Gateway address**. Tap the address to hide it. Starting
+a call or leaving the screen hides it again.
+
 Keep the app in the foreground until connected. Established calls use
 background audio; an unfinished startup stops if backgrounded. See [Watch setup and limits](/platforms/ios#standalone-voice).
 

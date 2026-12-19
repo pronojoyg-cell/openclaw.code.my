@@ -3,17 +3,12 @@ import SwiftUI
 struct WatchRealtimeCallView: View {
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var audioSettingFailed = false
+
     let directNode: WatchDirectNode
 
     private var controller: WatchRealtimeCallController {
         self.directNode.voiceCall
-    }
-
-    private var hasCall: Bool {
-        switch self.controller.state {
-        case .idle, .failed: false
-        default: true
-        }
     }
 
     private var statusText: String {
@@ -64,12 +59,15 @@ struct WatchRealtimeCallView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     // Setup must remain visible above disabled Start on compact Watch displays.
-                    if self.directNode.voiceConnection != nil {
+                    if let connection = self.directNode.voiceConnection {
                         self.header
-
-                        TalkWaveformView(phase: self.waveformPhase)
-                            .frame(height: 40)
-                            .accessibilityHidden(true)
+                        if self.controller.hasCall {
+                            TalkWaveformView(phase: self.waveformPhase)
+                                .frame(height: 40)
+                                .accessibilityHidden(true)
+                        } else {
+                            self.audioSetting(for: connection)
+                        }
                     }
 
                     Text(self.statusText)
@@ -80,6 +78,10 @@ struct WatchRealtimeCallView: View {
                     if self.directNode.voiceConnection == nil {
                         self.setupGuidance
                     } else if self.controller.state == .idle {
+                        Text("Send call audio through your paired Gateway instead of directly to the voice provider.")
+                            .font(WatchClawType.body(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("Keep OpenClaw on screen until connected. Tap End to finish.")
                             .font(WatchClawType.body(size: 12))
                             .foregroundStyle(.secondary)
@@ -107,6 +109,13 @@ struct WatchRealtimeCallView: View {
                     if !self.controller.latestAssistantTranscript.isEmpty {
                         self.transcript(title: "Claw", text: self.controller.latestAssistantTranscript)
                     }
+
+                    if self.scenePhase == .active, self.controller.state == .idle,
+                       self.directNode.voiceConnection != nil, let endpoint = self.directNode.endpointText
+                    {
+                        WatchGatewayAddress(endpoint: endpoint)
+                            .id(endpoint)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -121,6 +130,25 @@ struct WatchRealtimeCallView: View {
         .background(WatchClawStyle.background.ignoresSafeArea())
         .navigationTitle("Voice")
         .toolbar(.visible, for: .navigationBar)
+        .alert("Could not save audio setting", isPresented: self.$audioSettingFailed) {
+            Button("OK") {}
+        } message: {
+            Text("Check your Watch connection and try again. The previous setting is still in use.")
+        }
+    }
+
+    private func audioSetting(for connection: WatchVoiceConnection) -> some View {
+        Toggle(isOn: Binding(
+            get: { connection.useGatewayAudio },
+            set: { enabled in
+                self.audioSettingFailed = !self.directNode.setGatewayAudio(enabled, for: connection)
+            })) {
+                Text("Gateway audio")
+                    .font(WatchClawType.body(size: 13, weight: .semibold))
+            }
+            .accessibilityIdentifier("watch-voice-gateway-audio")
+                .accessibilityHint(
+                    "Send call audio through your paired Gateway instead of directly to the voice provider.")
     }
 
     private var header: some View {
@@ -128,12 +156,10 @@ struct WatchRealtimeCallView: View {
             Text("Talk on Watch")
                 .font(WatchClawType.title(size: 19))
                 .fixedSize(horizontal: false, vertical: true)
-            if let endpoint = self.directNode.endpointText {
-                Text(verbatim: endpoint)
-                    .font(WatchClawType.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
+            if self.controller.hasCall, self.directNode.voiceConnection?.useGatewayAudio == true {
+                Text("Audio via Gateway")
+                    .font(WatchClawType.captionSemiBold)
+                    .foregroundStyle(WatchClawStyle.accent)
             }
         }
     }
@@ -174,7 +200,7 @@ struct WatchRealtimeCallView: View {
     }
 
     @ViewBuilder private var controls: some View {
-        if self.hasCall {
+        if self.controller.hasCall {
             HStack(spacing: 6) {
                 Button {
                     self.controller.setMuted(!self.controller.isMuted)
@@ -229,11 +255,29 @@ struct WatchRealtimeCallView: View {
     }
 
     private func startCall() {
-        guard !self.hasCall, self.scenePhase == .active,
-              let connection = self.directNode.voiceConnection
-        else { return }
-        self.controller.start(connection: connection) { [weak directNode = self.directNode] in
-            directNode?.voiceConnection == connection
+        guard self.scenePhase == .active else { return }
+        self.directNode.startVoiceCall()
+    }
+}
+
+private struct WatchGatewayAddress: View {
+    let endpoint: String
+    @State private var isRevealed = false
+
+    var body: some View {
+        Button {
+            self.isRevealed.toggle()
+        } label: {
+            if self.isRevealed {
+                Text(verbatim: self.endpoint)
+                    .font(WatchClawType.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHint("Hide Gateway address")
+            } else {
+                Text("Show Gateway address")
+                    .font(WatchClawType.captionSemiBold)
+            }
         }
+        .accessibilityIdentifier("watch-voice-gateway-address")
     }
 }

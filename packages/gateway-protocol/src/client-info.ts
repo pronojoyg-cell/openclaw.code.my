@@ -73,6 +73,7 @@ export const OPTIONAL_AUTH_ACCOUNT_NAME_CAP = "optional-auth-account-name";
 
 export const GATEWAY_CLIENT_CAPS = {
   AGENT_KIND: "agent-kind",
+  AGENT_LIST_COMPACT: "agent-list-compact",
   APPROVALS: "approvals",
   APPROVAL_REVIEW_EVIDENCE: "approval-review-evidence",
   CHAT_ONLY_ASSISTANT_TEXT: "chat-only-assistant-text",
