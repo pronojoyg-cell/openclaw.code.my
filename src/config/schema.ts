@@ -1,3 +1,4 @@
+import { mapJsonSchema } from "@openclaw/normalization-core/json-schema";
 import type {
   PluginConfigUiHint,
   PluginManifestConfigArgvPath,
@@ -27,6 +28,32 @@ export type { ConfigSchemaResponse } from "./schema.shared.js";
 type ConfigSchema = Record<string, unknown>;
 
 type JsonSchemaNode = Record<string, unknown>;
+
+function definesSchemaResource(schema: Record<string, unknown>): boolean {
+  return typeof schema.$id === "string" && schema.$id !== "" && !schema.$id.startsWith("#");
+}
+
+function escapeJsonPointerSegment(segment: string): string {
+  return segment.replaceAll("~", "~0").replaceAll("/", "~1");
+}
+
+function rebaseLocalSchemaRefs(schema: unknown, basePointer: string): JsonSchemaNode {
+  return mapJsonSchema(structuredClone(schema) as JsonSchemaNode, (node, ancestors) => {
+    const ref = node.$ref;
+    if (
+      typeof ref !== "string" ||
+      !ref.startsWith("#/") ||
+      [...ancestors, node].some(definesSchemaResource)
+    ) {
+      return node;
+    }
+    return { ...node, $ref: `#${basePointer}${ref.slice(1)}` };
+  }) as JsonSchemaNode;
+}
+
+function extensionSchemaPointer(...segments: string[]): string {
+  return segments.map((segment) => `/${escapeJsonPointerSegment(segment)}`).join("");
+}
 
 function isObjectSchema(schema: JsonSchemaObject): boolean {
   const type = schema.type;
@@ -326,7 +353,19 @@ function mergeExtensionSchemas(
       ? structuredClone(entryBase)
       : { type: "object" };
     const baseConfigSchema = asSchemaObject(entryObject.properties?.config);
-    const pluginConfigSchema = structuredClone(plugin.configSchema);
+    const pluginConfigSchema = rebaseLocalSchemaRefs(
+      plugin.configSchema,
+      extensionSchemaPointer(
+        "properties",
+        "plugins",
+        "properties",
+        "entries",
+        "properties",
+        plugin.id,
+        "properties",
+        "config",
+      ),
+    );
     const pluginSchema = asSchemaObject(pluginConfigSchema);
     const nextConfigSchema =
       baseConfigSchema &&
@@ -355,11 +394,15 @@ function mergeExtensionSchemas(
       continue;
     }
     const existing = asSchemaObject(channelProps[channel.id]);
-    const incoming = asSchemaObject(channel.configSchema);
+    const channelConfigSchema = rebaseLocalSchemaRefs(
+      channel.configSchema,
+      extensionSchemaPointer("properties", "channels", "properties", channel.id),
+    );
+    const incoming = asSchemaObject(channelConfigSchema);
     if (existing && incoming && isObjectSchema(existing) && isObjectSchema(incoming)) {
       channelProps[channel.id] = mergeObjectSchema(existing, incoming);
     } else {
-      channelProps[channel.id] = structuredClone(channel.configSchema);
+      channelProps[channel.id] = channelConfigSchema;
     }
   }
 
