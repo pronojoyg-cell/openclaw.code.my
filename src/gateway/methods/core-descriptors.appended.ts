@@ -56,4 +56,5 @@ export const CORE_GATEWAY_METHOD_SPECS_APPENDED = [
   ["session.members.revokeToolGrant", "sessions-sharing", "operator.write", "2026.12"],
   ["plugins.recipes", "plugins", "operator.read", "2026.12"],
   ["users.create", "users", "operator.admin", "2026.12", PROFILE_DEPENDENT],
+  ["sessions.processes.background", "session-processes", "operator.write", "2026.12"],
 ] as const satisfies readonly CoreGatewayMethodSpecRow[];

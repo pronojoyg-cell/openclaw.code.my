@@ -51,6 +51,7 @@ import type { NativeMessageGroupOptions } from "./chat-message-group-options.ts"
 import { syncToolDisclosureOverflow } from "./chat-tool-card-chrome.tsx";
 import { createToolOperationCopy } from "./chat-tool-operation-copy-loader.ts";
 import { ToolReviewOutcome } from "./chat-tool-outcome-summary.solid.tsx";
+import { ChatBackgroundAction } from "./chat-working-indicator.tsx";
 
 function prepareActivityGroup(
   label: ReturnType<typeof createToolOperationCopy>["label"],
@@ -307,6 +308,7 @@ function ActivityGroupBody(props: {
   const soleStep = () => state().soleStep && !props.options.bubbleMode;
   const exposed = () => soleStep() || props.inline;
   const compact = () => Boolean(props.options.bubbleMode);
+  const moveToBackground = () => (state().activeGroup ? props.options.backgroundAction : undefined);
   const liveBubble = () =>
     compact() &&
     (props.liveBubble ??
@@ -322,6 +324,7 @@ function ActivityGroupBody(props: {
           "chat-activity-group--inline": props.inline,
           "chat-activity-group--bubble": compact(),
           "chat-activity-group--working": liveBubble(),
+          "chat-activity-group--movable": Boolean(moveToBackground()),
           "is-open": !soleStep() && state().activityExpanded,
         },
       ]}
@@ -382,6 +385,7 @@ function ActivityGroupBody(props: {
       >
         <Show when={exposed() || state().activityExpanded}>{props.renderEntries()}</Show>
       </div>
+      <ChatBackgroundAction backgroundAction={moveToBackground()} />
     </div>
   );
 }
