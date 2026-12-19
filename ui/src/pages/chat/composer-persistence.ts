@@ -1,3 +1,4 @@
+import { createChangeListeners } from "../../../../src/shared/listeners.ts";
 import type { DurableComposerDraftScope } from "../../lib/chat/composer-draft-store.runtime.ts";
 import { updateHumanMentions } from "../../lib/chat/human-mentions.ts";
 import { nextDraftRevision } from "../../lib/chat/outbox-store-draft-state.ts";
@@ -99,6 +100,8 @@ function restoreChatComposerState(
 }
 
 export class ChatComposerPersistence {
+  readonly #changes = createChangeListeners();
+  readonly subscribe = this.#changes.subscribe;
   #timer: ReturnType<typeof globalThis.setTimeout> | null = null;
   #ready = false;
   #pending: ChatComposerDraftSnapshot | null = null;
@@ -119,6 +122,7 @@ export class ChatComposerPersistence {
       reportChatComposerDraftStorageError(state, operation);
     },
     () => this.persistChangedState(),
+    () => this.#changes.publish(),
   );
 
   readonly #getState: () => DurableChatComposerPersistenceState | undefined;
@@ -147,6 +151,10 @@ export class ChatComposerPersistence {
 
   get restoring(): Promise<void> {
     return this.#durablePersistence.restoring;
+  }
+
+  get restorePending(): boolean {
+    return this.#durablePersistence.restorePending;
   }
 
   get draftRevision(): number {
@@ -561,6 +569,7 @@ export class ChatComposerPersistence {
       expectedDraftRevision,
       this.#lastPersisted,
       restoredAttachmentVersion,
+      this.#pending?.durable,
     );
   }
 
@@ -647,6 +656,8 @@ export class ChatComposerPersistence {
         return {
           latestRevision: this.#forceDurableOwnerRestore ? 0 : this.#latestDraftRevision,
           attachmentVersion: baseline.durable?.attachmentVersion,
+          goalMode: baseline.goalMode,
+          snapshot: baseline.durable,
           signature: this.#currentContentSignature(state),
           onCurrentWins: (storedRevision) => {
             this.#forceDurableOwnerRestore = false;
@@ -695,8 +706,17 @@ export class ChatComposerPersistence {
             state.chatMessage = text;
             state.chatMentions = draft.mentions;
           }
-          state.chatGoalDraftMode = draft.goalMode ?? null;
           state.chatReplyTarget = draft.replyTarget ?? null;
+        }
+        if (
+          newerCaption &&
+          state.chatGoalDraftMode?.action === "edit" &&
+          draft.goalMode?.action === "edit"
+        ) {
+          state.chatGoalDraftMode.previousDraft.chatAttachments =
+            draft.goalMode.previousDraft.chatAttachments;
+        } else {
+          state.chatGoalDraftMode = draft.goalMode ?? null;
         }
         state.chatAttachments = draft.attachments;
         releaseChatAttachmentPayloads(displaced);

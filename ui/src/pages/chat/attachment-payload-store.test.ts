@@ -13,6 +13,7 @@ import { createStorageMock } from "../../test-helpers/storage.ts";
 import {
   cloneChatAttachmentsForIndependentOwner,
   getChatAttachmentDataUrl,
+  getChatAttachmentStorageData,
   getChatAttachmentPreviewUrl,
   getChatAttachmentVideoPosterUrl,
   registerChatAttachmentPayload,
@@ -24,7 +25,10 @@ import type { ChatWorkContext } from "./chat-work-context.ts";
 import { AssistantAttachments } from "./components/chat-message-attachments-solid.tsx";
 import { projectMessageMedia } from "./components/chat-message-media-projection.ts";
 import { stubObjectUrls } from "./components/chat-message-media.test-helpers.ts";
-import { hydrateDurableComposerAttachments } from "./durable-composer-persistence.ts";
+import {
+  captureDurableChatAttachments,
+  hydrateDurableComposerAttachments,
+} from "./durable-composer-persistence.ts";
 import { installOutboxBrowserStorage } from "./outbox-browser.test-support.ts";
 import { prepareOutboxPayload } from "./outbox-payloads.ts";
 import { buildLocalUserMessage } from "./user-message-content.ts";
@@ -68,6 +72,15 @@ function selected(): ChatAttachment {
   owned.push(attachment);
   return attachment;
 }
+it("reads inline rollback bytes without retaining an orphaned payload", async () => {
+  const metadata = { ...pdf, id: "rollback-inline" };
+  const snapshot = { ...metadata, dataUrl };
+  const stored = getChatAttachmentStorageData(snapshot);
+  expect(stored).toBeInstanceOf(Blob);
+  expect(stored instanceof Blob ? await stored.text() : null).toBe("%PDF-1.4\n");
+  expect(getChatAttachmentDataUrl(metadata)).toBeNull();
+});
+
 it("retains document Open and Download after complete outbox hydration", async () => {
   const host = makeChatHost({
     requestHandlers: {},
@@ -154,9 +167,11 @@ it("drops a saved plugin reference that no longer validates instead of restoring
 });
 
 it("keeps restored and independently cloned preview ownership separate", async () => {
-  const [restored] = await hydrateDurableComposerAttachments([
-    { blob: new browserBlob(["%PDF-1.4\n"]), ...pdfMetadata },
-  ]);
+  const stored = [{ blob: new browserBlob(["%PDF-1.4\n"]), ...pdfMetadata, draftId: "saved-pdf" }];
+  const [restored] = await hydrateDurableComposerAttachments(stored);
+  const [otherPane] = await hydrateDurableComposerAttachments(stored);
+  assert(otherPane, "Missing other pane's draft");
+  owned.push(otherPane);
   assert(restored, "Missing restored draft");
   owned.push(restored);
   expect(created.size).toBe(0);
@@ -165,6 +180,13 @@ it("keeps restored and independently cloned preview ownership separate", async (
   assert(clone, "Missing independent attachment");
   owned.push(clone);
   expect(clone.id).not.toBe(restored.id);
+  expect(otherPane.id).not.toBe(restored.id);
+  expect(captureDurableChatAttachments([otherPane])?.[0]?.draftId).toBe(
+    captureDurableChatAttachments([restored])?.[0]?.draftId,
+  );
+  expect(captureDurableChatAttachments([clone])?.[0]?.draftId).not.toBe(
+    captureDurableChatAttachments([restored])?.[0]?.draftId,
+  );
   const first = getChatAttachmentPreviewUrl(restored);
   const second = getChatAttachmentPreviewUrl(clone);
   expect(first).toMatch(/^blob:/);

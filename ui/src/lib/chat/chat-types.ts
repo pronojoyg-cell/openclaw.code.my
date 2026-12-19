@@ -46,6 +46,7 @@ export type ChatSelectionAnnotation = ChatSelectionSource & {
 
 export type ChatAttachment = {
   id: string;
+  draftId?: string;
   dataUrl?: string;
   previewUrl?: string;
   mimeType: string;
@@ -89,7 +90,7 @@ export type DurableDraftModelSelection = {
   cyberAccessProgram?: CyberAccessProgram;
 };
 
-export type DurableComposerDraft = {
+export type DurableComposerDraft<Attachment = DurableComposerDraftAttachment> = {
   revision: number;
   attachmentVersion?: string;
   text: string;
@@ -98,7 +99,8 @@ export type DurableComposerDraft = {
   replyTarget?: ChatReplyTarget;
   modelSelection?: DurableDraftModelSelection;
   permissionMode?: SessionPermissionMode;
-  attachments: DurableComposerDraftAttachment[];
+  attachments: Attachment[];
+  goalPreviousAttachments?: Array<number | Attachment>;
   questionDrafts?: DurableQuestionDraft[];
   selectionAnnotations?: ChatSelectionAnnotation[];
 };
@@ -120,7 +122,12 @@ export type ChatInputDraft = {
   chatMentions?: readonly HumanMention[];
 };
 
-export type ChatGoalDraftMode<Draft = ChatInputDraft> = { sessionId?: string } & (
+type ChatGoalPreviousDraft = ChatInputDraft & {
+  chatAttachments?: ChatAttachment[];
+  attachmentSignature?: string;
+};
+
+export type ChatGoalDraftMode<Draft = ChatGoalPreviousDraft> = { sessionId?: string } & (
   | { action: "start"; fromCommand?: true }
   | { action: "edit"; goalId: string; previousDraft: Draft }
 );
