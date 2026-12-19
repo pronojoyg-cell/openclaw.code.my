@@ -206,7 +206,7 @@ function* resolveAgentSkillCommandWorkspaces(params: AgentSkillCommandParams, al
     const remote = allowRemote
       ? Boolean(getAgentWorkspaceAccess(workspaceDir, "loadSkills")?.loadSkills)
       : hasRemoteWorkspace(workspaceDir);
-    if (!remote) {
+    if (!remote && !(hasSingleAgentContext && params.sessionEntry)) {
       if (!fs.existsSync(workspaceDir)) {
         logVerbose(`Skipping agent "${agentId}": workspace does not exist: ${workspaceDir}`);
         continue;
