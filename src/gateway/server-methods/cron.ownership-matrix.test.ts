@@ -18,17 +18,21 @@ import {
 } from "../../cron/run-authority.js";
 import { createCronStoreHarness } from "../../cron/service.test-harness.js";
 import { loadCronStore, saveCronStore } from "../../cron/store.js";
+import { makeCronStreamSandboxTarget } from "../../cron/stream-sandbox.test-support.js";
 import type { CronJob, CronJobCreate, CronJobPatch, CronStoredJob } from "../../cron/types.js";
 import {
   claimAgentRunDelegatedAuthority,
   releaseAgentRunDelegatedAuthority,
 } from "../../infra/agent-run-registry.js";
 import { resetPluginRuntimeStateForTest } from "../../plugins/runtime.js";
+import { ensureGatewayOwnerProfile, ensureProfileForEmail } from "../../state/user-profiles.js";
+import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
 import {
   createCronCreatorAuthorityRunScope,
   mintCronCreatorAuthorityGrant,
   revokeCronCreatorAuthorityRunScope,
 } from "../cron-creator-authority-grant.js";
+import { createOperatorClient } from "../server-plugin-in-process-dispatch.test-support.js";
 import { cronJobMatchesDeclarationScope, readCronCallerScope } from "./cron-caller-scope.js";
 import { createReadService } from "./cron-read.test-support.js";
 import {
@@ -197,6 +201,80 @@ describe("cron ownership access matrix", () => {
     setCronValidationTestRegistry();
   });
   afterEach(() => resetPluginRuntimeStateForTest());
+
+  it.each(["guard", "locked update"])(
+    "rejects activation when a host stream replaces an ordinary job at the %s",
+    async (boundary) => {
+      await withOpenClawTestState(
+        { scenario: "minimal", prepareProfileCatalog: true },
+        async () => {
+          const profileId = ensureProfileForEmail("owner@example.test").id;
+          const client = createOperatorClient({ profileId, scopes: ["operator.write"] });
+          const job = createCronJob({ ownerProfileId: profileId, enabled: true });
+          const context = createCronTestContext(
+            {
+              ...job,
+              schedule: { kind: "stream", command: ["fixture"] },
+              state: { streamRestartExhausted: true },
+            },
+            getRuntimeConfig,
+          );
+          context.cron.readJob.mockResolvedValue(job);
+          if (boundary === "locked update") {
+            context.cron.getJob.mockReturnValue(job);
+          }
+          const { respond } = await invokeCron(
+            "cron.update",
+            { id: job.id, patch: { enabled: true } },
+            { context, client },
+          );
+          expect(respond.mock.calls[0]?.[2]).toMatchObject({
+            code: "FORBIDDEN",
+            message: expect.stringContaining("Ask an administrator with operator.admin"),
+          });
+          expect(context.cron.updateWithPrecondition).toHaveBeenCalledTimes(
+            boundary === "guard" ? 0 : 1,
+          );
+          expect(context.committedUpdates).toEqual([]);
+        },
+      );
+    },
+  );
+
+  it("checks the owner and host execution again when committing a manual run", async () => {
+    await withOpenClawTestState({ scenario: "minimal", prepareProfileCatalog: true }, async () => {
+      const profileId = ensureProfileForEmail("owner@example.test").id;
+      const client = createOperatorClient({ profileId, scopes: ["operator.write"] });
+      const job = createCronJob({ ownerProfileId: profileId });
+      const context = createCronTestContext(job, getRuntimeConfig);
+      const run = () => invokeCron("cron.run", { id: job.id }, { context, client });
+      expectCronReply((await run()).respond, expect.objectContaining({ enqueued: true }));
+      for (const changed of [
+        { ownerProfileId: ensureGatewayOwnerProfile("Shared").id },
+        { payload: { kind: "command", argv: ["fixture"] } },
+        { schedule: { kind: "on-exit", command: "fixture" } },
+        { schedule: { kind: "stream", command: ["fixture"] } },
+      ] satisfies Partial<CronJob>[]) {
+        context.cron.getJob.mockReturnValueOnce({ ...job, ...changed });
+        const reply = (await run()).respond.mock.calls[0];
+        expect(reply?.[0]).toBe(false);
+        if (!("ownerProfileId" in changed)) {
+          expect(reply?.[2]).toMatchObject({
+            code: "FORBIDDEN",
+            message: expect.stringContaining("Ask an administrator with operator.admin"),
+          });
+        }
+      }
+      const stream: CronStoredJob = {
+        ...job,
+        schedule: { kind: "stream", command: ["fixture"] },
+        streamSandbox: makeCronStreamSandboxTarget(),
+      };
+      context.cron.getJob.mockReturnValue(stream);
+      context.cron.readJob.mockResolvedValue(stream);
+      expectCronReply((await run()).respond, expect.objectContaining({ enqueued: true }));
+    });
+  });
 
   it.each([
     "model",

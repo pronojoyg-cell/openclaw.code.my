@@ -1,4 +1,5 @@
 import { createMemo, Show } from "solid-js";
+import { GATEWAY_OWNER_PROFILE_ID } from "../../../../packages/gateway-protocol/src/schema/user-profile-constants.js";
 import type { CronJob } from "../../api/types.ts";
 import { highlightCodeHtml } from "../../components/markdown-code-blocks.ts";
 import { Icon } from "../../components/solid/icon.tsx";
@@ -8,6 +9,7 @@ import { SettingsPage } from "../../components/solid/settings-ui.tsx";
 import { registerPreferencesEnglish } from "../../i18n/locales/en-preferences.ts";
 import { isCronJobRunning, resolveCronJobAttention } from "../../lib/cron-status.ts";
 import { jobToForm } from "../../lib/cron/form.ts";
+import { canExecuteCronJob } from "../../lib/cron/human-owner.ts";
 import { formatCronCadence } from "../../lib/presenter.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import { createMediaQuery } from "../../lib/reactive/platform.ts";
@@ -188,17 +190,17 @@ function DetailHeader(
         <Show when={props.selectedJob?.pendingOwnerProfileId}>
           {(pending) => (
             <div class="cron-detail-description" data-test-id="cron-transfer-pending">
-              {t("cron.form.transferOffered", {
-                name: props.ownerOptions?.find((p) => p.value === pending())?.label ?? pending(),
-              })}
-              <Show
-                when={
-                  (pending() === props.gateway?.snapshot.selfUser?.id ||
-                    props.selectedJob?.ownerProfileId === props.gateway?.snapshot.selfUser?.id) &&
-                  props.selectedJob &&
-                  props.onAcceptTransfer
-                }
-              >
+              {t(
+                pending() !== GATEWAY_OWNER_PROFILE_ID
+                  ? "cron.form.transferOffered"
+                  : props.sharedOwnerVerificationUnavailable
+                    ? "cron.form.sharedTransferUnavailable"
+                    : "cron.form.sharedTransferOffered",
+                {
+                  name: props.ownerOptions?.find((p) => p.value === pending())?.label ?? pending(),
+                },
+              )}
+              <Show when={props.gateway && props.selectedJob && props.onAcceptTransfer}>
                 <button
                   type="button"
                   class="btn btn--sm"
@@ -237,7 +239,12 @@ function DetailHeader(
               <EditorActions {...props} mode="job" onCancel={() => props.onCancelEdit()} />
             ) : props.canManage ? (
               <>
-                <Show when={job.enabled || job.payloadSource?.kind !== "scriptCopy"}>
+                <Show
+                  when={
+                    canExecuteCronJob(props.gateway, job) &&
+                    (job.enabled || job.payloadSource?.kind !== "scriptCopy")
+                  }
+                >
                   <button
                     type="button"
                     class="btn btn--sm cron-run-now"
