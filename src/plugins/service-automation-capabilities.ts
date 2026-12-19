@@ -43,15 +43,16 @@ export function createPluginServiceAutomationCapabilities(params: {
   );
   const sessionWork: PluginServiceSessionWorkV1 = {
     version: 1,
-    withCurrent: async ({ agentId, sessionKey, toolName }, work) =>
-      (await loadSessionWork()).withCurrent({ agentId, sessionKey, toolName }, work),
-    admit: async ({ id, agentId, sessionKey, toolName, delegatedTools }) => {
+    withCurrent: async ({ agentId, sessionKey, toolName, workId }, work) =>
+      (await loadSessionWork()).withCurrent({ agentId, sessionKey, toolName, workId }, work),
+    admit: async ({ id, agentId, sessionKey, toolName, delegatedTools, nativeWebSearch }) => {
       const input = {
         id,
         agentId,
         sessionKey,
         toolName,
         ...(delegatedTools ? { delegatedTools: [...delegatedTools] } : {}),
+        ...(nativeWebSearch ? { nativeWebSearch } : {}),
       };
       return (await loadSessionWork()).admit(input);
     },

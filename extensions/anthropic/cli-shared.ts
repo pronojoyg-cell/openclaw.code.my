@@ -333,22 +333,32 @@ function stripClaudeArgs(
   return normalized;
 }
 
-function resolveClaudeCliSideQuestionExecutionArgs(baseArgs: readonly string[]): string[] {
+function resolveClaudeCliSideQuestionExecutionArgs(
+  baseArgs: readonly string[],
+  nativeWebSearch?: true,
+): string[] {
   return [
     ...stripClaudeArgs(stripClaudeEffortArgs(baseArgs), {
       bare: CLAUDE_SIDE_QUESTION_BARE_ARGS,
       variadicValue: CLAUDE_SIDE_QUESTION_VARIADIC_VALUE_ARGS,
-      value: CLAUDE_SIDE_QUESTION_VALUE_ARGS,
+      value: nativeWebSearch
+        ? new Set([...CLAUDE_SIDE_QUESTION_VALUE_ARGS, "--fallback-model"])
+        : CLAUDE_SIDE_QUESTION_VALUE_ARGS,
     }),
     CLAUDE_SAFE_MODE_ARG,
     CLAUDE_TOOLS_ARG,
     "",
     CLAUDE_DISALLOWED_TOOLS_ARG,
-    CLAUDE_DENY_MCP_TOOLS_VALUE,
+    nativeWebSearch
+      ? normalizeSortedUniqueTrimmedStringList([
+          CLAUDE_DENY_MCP_TOOLS_VALUE,
+          ...readClaudeToolDenials(baseArgs),
+        ]).join(",")
+      : CLAUDE_DENY_MCP_TOOLS_VALUE,
     CLAUDE_STRICT_MCP_CONFIG_ARG,
     CLAUDE_NO_SESSION_PERSISTENCE_ARG,
     CLAUDE_MAX_TURNS_ARG,
-    "1",
+    nativeWebSearch ? "8" : "1",
     CLAUDE_PERMISSION_MODE_ARG,
     "default",
   ];
@@ -415,6 +425,16 @@ export function resolveClaudeCliExecutionArgs(
   context: CliBackendResolveExecutionArgsContext,
   options: { excludeDynamicSystemPromptSections?: boolean } = {},
 ): string[] {
+  if (
+    context.nativeWebSearch &&
+    (context.executionMode !== "side-question" ||
+      context.toolAvailability?.native.length !== 1 ||
+      context.toolAvailability.native[0] !== "WebSearch" ||
+      context.toolAvailability.openClaw.length !== 0 ||
+      context.toolAvailability.discovery?.length)
+  ) {
+    throw new Error("Native web search requires isolated WebSearch-only availability.");
+  }
   const normalizedArgs = normalizeClaudeBackendArgs(context);
   const baseArgs = context.hostOwnedTools?.includes("exec")
     ? [
@@ -427,7 +447,7 @@ export function resolveClaudeCliExecutionArgs(
     : normalizedArgs;
   const executionArgs =
     context.executionMode === "side-question"
-      ? resolveClaudeCliSideQuestionExecutionArgs(baseArgs)
+      ? resolveClaudeCliSideQuestionExecutionArgs(baseArgs, context.nativeWebSearch)
       : applyClaudeCliFastModeArgs(
           applyClaudeCliEffortArgs(baseArgs, context.thinkingLevel),
           context,

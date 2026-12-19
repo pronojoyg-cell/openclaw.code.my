@@ -1,6 +1,7 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { ErrorCodes, errorShape } from "../../packages/gateway-protocol/src/index.js";
 import { GATEWAY_OWNER_PROFILE_ID } from "../../packages/gateway-protocol/src/schema/users.js";
+import type { NativeWebSearchBinding } from "../agents/isolated-completion-types.js";
 import { isRuntimeToolAllowed, isToolAllowedByPolicyName } from "../agents/tool-policy-match.js";
 import { getGatewayToolCallerIdentity } from "../agents/tools/gateway-caller-context.js";
 import type { PluginRegistry } from "../plugins/registry-types.js";
@@ -8,6 +9,7 @@ import { parseAgentSessionKey, isIncognitoSessionKey } from "../routing/session-
 import { onSessionIdentityMutation } from "../sessions/session-lifecycle-events.js";
 import { sessionChanges } from "../sessions/session-row-changes.js";
 import { prepareUserProfileRoleAuthority } from "../state/user-channel-identity-operations.js";
+import { isUserModelAuthProfileId } from "../state/user-model-account-id.js";
 import { onUserProfilesChanged } from "../state/user-profile-events.js";
 import type { GatewayMethodOwner, GatewayMethodSessionAccess } from "./methods/descriptor.js";
 import { operatorRefusalText } from "./operator-refusal.js";
@@ -70,6 +72,7 @@ export class SessionAccessPreparationPendingError extends SessionMutationAuthori
 
 export async function prepareGatewaySessionAccessAuthority(request: {
   policy: GatewayMethodSessionAccess;
+  nativeWebSearch?: NativeWebSearchBinding;
   methodOwner?: GatewayMethodOwner;
   pluginRegistry?: PluginRegistry;
   requestParams: unknown;
@@ -121,7 +124,11 @@ export async function prepareGatewaySessionAccessAuthority(request: {
   const originalScopes = [...(client?.connect.scopes ?? [])];
   const tool = client?.internal?.agentToolCaller;
   const runtime = client?.internal?.agentRuntimeIdentity;
-  const ambient = client?.internal?.syntheticClient ? getGatewayToolCallerIdentity() : undefined;
+  const ambient =
+    client?.internal?.syntheticClient ||
+    (params.nativeWebSearch && requiredToolName === "web_search")
+      ? getGatewayToolCallerIdentity()
+      : undefined;
   const service = readPluginSessionWorkAuthority();
   const serviceOwner =
     service && client?.internal?.pluginRuntimeOwnerId === service.pluginId
@@ -172,9 +179,24 @@ export async function prepareGatewaySessionAccessAuthority(request: {
         ) {
           denied();
         }
-        ambient.assertToolAllowed(requiredTool);
+        if (params.nativeWebSearch && requiredTool === "web_search") {
+          if (!params.nativeWebSearch.tools.length) {
+            denied("Native web search was not admitted by the invoking runtime.");
+          }
+          if (!ambient.nativeWebSearch?.tools.length) {
+            ambient.assertToolAllowed(requiredTool);
+          }
+        } else {
+          ambient.assertToolAllowed(requiredTool);
+        }
       } else if (serviceOwner) {
-        service!.assertToolAllowed(requiredTool);
+        if (params.nativeWebSearch && requiredTool === "web_search") {
+          if (!params.nativeWebSearch.tools.length) {
+            denied("Native web search was not admitted by the original runtime.");
+          }
+        } else {
+          service!.assertToolAllowed(requiredTool);
+        }
       } else if (!inheritedPolicy) {
         denied();
       }
@@ -222,6 +244,19 @@ export async function prepareGatewaySessionAccessAuthority(request: {
     if (actor?.kind !== "system" && (!profile || profile.profileId !== profileId)) {
       denied("This operation requires a current authenticated profile.");
     }
+    const personalProfile = params.nativeWebSearch?.authProfileId;
+    let account: { isCurrent: () => boolean } | undefined;
+    if (personalProfile && isUserModelAuthProfileId(personalProfile)) {
+      const { prepareUserModelAccountAuthority } =
+        await import("../state/user-model-account-operations.js");
+      account = profileId
+        ? await prepareUserModelAccountAuthority({ profileId, authProfileId: personalProfile })
+        : undefined;
+      assertIngress();
+      if (!account?.isCurrent()) {
+        denied("The current source cannot use the accepted native search account.");
+      }
+    }
     await projection.prepareMembership();
     assertIngress();
     const query = { agentId: parsed.agentId, key: sessionKey };
@@ -253,8 +288,17 @@ export async function prepareGatewaySessionAccessAuthority(request: {
         ...(captured ? { operatorRunAuthority: captured.authority } : {}),
       },
     };
-    const resolveToolPolicy = (current: typeof original) =>
-      params.policy.requiredTool
+    const resolveToolPolicy = (current: typeof original) => {
+      const config = params.context.getRuntimeConfig();
+      if (
+        params.nativeWebSearch &&
+        (current.entry.toolOverrides?.webSearch === false ||
+          config.tools?.web?.search?.enabled === false ||
+          config.tools?.web?.search?.provider?.trim())
+      ) {
+        denied("Native web search is disabled or a hosted search provider is selected.");
+      }
+      return params.policy.requiredTool
         ? resolveSessionResourceToolPolicy({
             config: params.context.getRuntimeConfig(),
             client: policyClient,
@@ -262,8 +306,10 @@ export async function prepareGatewaySessionAccessAuthority(request: {
             readPreparedSessionEntry: (sourceQuery) => projection.sharingTarget(sourceQuery)?.entry,
             toolName: params.policy.requiredTool,
             toolMeta,
+            executionModel: requiredToolName === "web_search" ? params.nativeWebSearch : undefined,
           })
         : undefined;
+    };
     const toolPolicy = resolveToolPolicy(original);
     const currentRole = () =>
       actor?.kind === "system" || profileId === GATEWAY_OWNER_PROFILE_ID
@@ -271,6 +317,9 @@ export async function prepareGatewaySessionAccessAuthority(request: {
         : resolveOperatorRolePolicy(policyClient, params.context.getRuntimeConfig());
     const sandboxRequired =
       currentRole()?.sandbox === "required" || toolPolicy?.sandboxRequired === true;
+    if (params.nativeWebSearch && sandboxRequired) {
+      denied("Native web search is unavailable when sandboxing is required.");
+    }
     let sessionRetired = false;
     let actorRetired = false;
     let invocationClosed = false;
@@ -305,7 +354,7 @@ export async function prepareGatewaySessionAccessAuthority(request: {
       }
       try {
         originalGrant?.assertCurrent();
-        if (profile && !profile.isCurrent()) {
+        if ((profile && !profile.isCurrent()) || (account && !account.isCurrent())) {
           denied();
         }
         const role = currentRole();
