@@ -87,6 +87,7 @@ export type ModelFallbackProbeOptions = {
 export type ModelFallbackRunOptions = ModelFallbackProbeOptions & {
   isFinalFallbackAttempt?: boolean;
   configuredFallbackProfileId?: string;
+  onAttemptedModel?: (route: ModelCandidate) => void;
   modelRoutingProvenance: ModelFallbackAttemptProvenance;
 };
 
@@ -509,8 +510,10 @@ function resolveModelFallbackCandidateAgentRuntime(
 function buildFailedCandidateAttempt(
   candidate: ModelCandidate,
   described: ReturnType<typeof describeFailoverError>,
+  attemptedModel?: ModelCandidate,
   authProfileReason?: FallbackAttempt["authProfileReason"],
 ): FallbackAttempt {
+  const { provider, model } = attemptedModel ?? candidate;
   const rawError =
     !described.provider ||
     (described.provider === candidate.provider &&
@@ -518,8 +521,11 @@ function buildFailedCandidateAttempt(
       ? described.rawError
       : undefined;
   return {
-    provider: candidate.provider,
-    model: candidate.model,
+    provider,
+    model,
+    ...(attemptedModel
+      ? { plannedModel: { provider: candidate.provider, model: candidate.model } }
+      : {}),
     error: rawError || described.message,
     ...(rawError ? { errorIsProviderDiagnostic: true } : {}),
     reason: described.reason ?? "unknown",
@@ -538,6 +544,7 @@ function buildFailedCandidateAttempt(
 export function recordFailedCandidateAttempt(params: {
   attempts: FallbackAttempt[];
   candidate: ModelCandidate;
+  attemptedModel?: ModelCandidate;
   error: unknown;
   authProfileReason?: FallbackAttempt["authProfileReason"];
   runId?: string;
@@ -552,16 +559,18 @@ export function recordFailedCandidateAttempt(params: {
   requestedModelMatched: boolean;
   fallbackConfigured: boolean;
 }): ModelFallbackStepFields | undefined {
-  const { attempts, error, ...observation } = params;
+  const { attempts, attemptedModel, error, ...observation } = params;
   const described = describeFailoverError(error);
   const attempt = buildFailedCandidateAttempt(
     params.candidate,
     described,
+    attemptedModel,
     params.authProfileReason,
   );
   attempts.push(attempt);
   return logModelFallbackDecision({
     ...observation,
+    candidate: { ...observation.candidate, provider: attempt.provider, model: attempt.model },
     decision: "candidate_failed",
     requestedProvider: params.requestedProvider ?? params.candidate.provider,
     requestedModel: params.requestedModel ?? params.candidate.model,
@@ -575,12 +584,18 @@ export function recordFailedCandidateAttempt(params: {
 export function appendFailedCandidateAttempt(params: {
   attempts: FallbackAttempt[];
   candidate: ModelCandidate;
+  attemptedModel?: ModelCandidate;
   error: unknown;
   authProfileReason?: FallbackAttempt["authProfileReason"];
 }): void {
   const described = describeFailoverError(params.error);
   params.attempts.push(
-    buildFailedCandidateAttempt(params.candidate, described, params.authProfileReason),
+    buildFailedCandidateAttempt(
+      params.candidate,
+      described,
+      params.attemptedModel,
+      params.authProfileReason,
+    ),
   );
 }
 
@@ -645,6 +660,8 @@ export function throwFallbackFailureSummary(params: {
       ? (coerceToFailoverError(error, { rateLimitAccounts: params.rateLimitAccounts }) ?? error)
       : toErrorObject(error, "Non-Error thrown");
   }
+  const finalCandidate = params.attempts.at(-1);
+  const plannedModel = finalCandidate?.plannedModel ?? finalCandidate;
   if (params.attribution?.sessionId) {
     void suspendSession({
       cfg: params.cfg,
@@ -652,8 +669,8 @@ export function throwFallbackFailureSummary(params: {
       agentDir: params.agentDir,
       sessionId: params.attribution.sessionId,
       reason: "circuit_open",
-      failedProvider: params.attempts.at(-1)?.provider ?? "unknown",
-      failedModel: params.attempts.at(-1)?.model ?? "unknown",
+      failedProvider: plannedModel?.provider ?? "unknown",
+      failedModel: plannedModel?.model ?? "unknown",
     });
   }
   const summary =
@@ -669,10 +686,10 @@ export function throwFallbackFailureSummary(params: {
   const lastPublicError =
     params.lastError instanceof FailoverError &&
     lastAttempt &&
-    lastAttempt.provider === params.lastError.provider &&
+    plannedModel?.provider === params.lastError.provider &&
     lastAttempt.code !== MODEL_FALLBACK_SKIPPED_CODE &&
     (!requested ||
-      (lastAttempt.provider === requested.provider && lastAttempt.model === requested.model))
+      (plannedModel?.provider === requested.provider && plannedModel.model === requested.model))
       ? params.lastError
       : undefined;
   throw withAgentTerminalSnapshot(
