@@ -313,6 +313,7 @@ describe("own PR inspection through the admitted agent tool and Gateway", () => 
     "other publisher",
     "changed head",
     "API error",
+    "unavailable read",
     "private base denied",
     "private head denied",
   ])("checks publisher PR contribution by account identity (%s)", async (kind) => {
@@ -333,9 +334,8 @@ describe("own PR inspection through the admitted agent tool and Gateway", () => 
         const denied =
           kind === "private base denied" ||
           (kind === "private head denied" && endpoint.startsWith("repos/contributor/"));
-        return commandResult(
-          JSON.stringify({ permission: denied ? "none" : "read", user: { id: 101 } }),
-        );
+        const body = JSON.stringify({ permission: denied ? "none" : "read", user: { id: 101 } });
+        return kind === "unavailable read" ? commandResult("", 1) : commandResult(body);
       }
       if (!argv.includes("graphql")) {
         return undefined;
@@ -368,7 +368,7 @@ describe("own PR inspection through the admitted agent tool and Gateway", () => 
                         id: "commit-node",
                         authors: {
                           nodes:
-                            delayed || kind === "committer" || kind === "unlinked"
+                            delayed || ["committer", "unlinked", "unavailable read"].includes(kind)
                               ? [other, { user: null }, { user: { databaseId: null } }]
                               : kind === "author"
                                 ? [linked]
@@ -397,7 +397,7 @@ describe("own PR inspection through the admitted agent tool and Gateway", () => 
       ["author", "coauthor", "committer", "later commit", "later author", "private"].includes(kind)
     ) {
       expect(await f.invoke()).toMatchObject({ author: { accountId: 42 } });
-    } else if (kind === "private base denied" || kind === "private head denied") {
+    } else if (kind.endsWith("denied") || kind === "unavailable read") {
       await expect(f.invoke()).rejects.toThrow("current repository access");
     } else {
       await expect(f.invoke()).rejects.toThrow("no linked account was verified");
