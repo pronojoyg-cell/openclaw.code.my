@@ -53,6 +53,10 @@ function formatFallbackAttemptReason(
   attempt: RuntimeFallbackAttempt,
   includeErrorDetails = true,
 ): string {
+  const reasonLabel = normalizeOptionalString(attempt.reasonLabel);
+  if (reasonLabel) {
+    return reasonLabel;
+  }
   if (isProviderRefusalFallbackAttempt(attempt)) {
     return PROVIDER_REFUSAL_FAILOVER_LABEL;
   }

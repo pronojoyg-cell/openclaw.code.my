@@ -35,6 +35,7 @@ export type RuntimeFallbackAttempt = Pick<
   | "status"
   | "code"
   | "authProfileReason"
+  | "reasonLabel"
 > & {
   reason: FailoverReason;
 };

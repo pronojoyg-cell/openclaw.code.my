@@ -416,6 +416,33 @@ it("classifies structured harness plan-only terminal results as fallback-eligibl
   expect(result.fallbackAttempts[0]?.reason).toBe("format");
 });
 
+it("preserves the bounded tool-policy label on runtime fallback attempts", async () => {
+  const followupRun = primaryRun();
+  const reasonLabel = "the harness cannot enforce this chat's tool restrictions";
+  state.runWithModelFallbackMock.mockImplementationOnce(async () => ({
+    result: { payloads: [{ text: "fallback ok" }], meta: {} },
+    provider: "anthropic",
+    model: "claude",
+    attempts: [
+      {
+        provider: "openai",
+        model: "gpt-5.4",
+        error:
+          "OpenCode cannot block `exec`, which this chat's tool policy denies. private-diagnostic-canary",
+        reason: "unknown",
+        reasonLabel,
+      },
+    ],
+  }));
+
+  const result = await runTurn({ followupRun });
+
+  assert(result.kind === "success");
+  expect(result.fallbackAttempts).toMatchObject([
+    { provider: "openai", model: "gpt-5.4", reason: "unknown", reasonLabel },
+  ]);
+});
+
 it.each(["sent", "buffered"] as const)(
   "does not classify empty final payloads with %s block replies",
   async (deliveryState) => {
