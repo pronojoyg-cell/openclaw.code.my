@@ -6,6 +6,7 @@ import {
   enqueueSessionEventForHost,
   type SessionEventTarget,
 } from "../auto-reply/reply/session-event-handoff.js";
+import type { GatewayContextResolver } from "../gateway/server-methods/types.js";
 import { isSystemEventStoreCurrent } from "../infra/system-event-ownership.js";
 import {
   enqueueDeferredSystemEventEntry,
@@ -15,6 +16,11 @@ import {
 } from "../infra/system-events.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { channelRouteDedupeKey } from "../plugin-sdk/channel-route.js";
+import {
+  getCanonicalGatewayContextResolver,
+  getPluginRuntimeGatewayRequestScope,
+  withPluginRuntimeGatewayContextResolver,
+} from "../plugins/runtime/gateway-request-scope.js";
 import { isSubagentSessionKey, parseAgentSessionKey } from "../routing/session-key.js";
 import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
@@ -30,6 +36,7 @@ type PendingNotice = {
   agentId: string;
   target: SessionEventTarget;
   occurrence: SystemEvent;
+  resolveGatewayContext?: GatewayContextResolver;
 };
 
 function noticeKey(notice: PendingNotice): string {
@@ -52,6 +59,16 @@ const notices = resolveGlobalSingleton(
       debounceMs: 20_000,
       maxWaitMs: 20_000,
       buildKey: noticeKey,
+      canAppend: (item, pending) => {
+        const incoming = item.resolveGatewayContext;
+        const existing = pending.findLast((n) => n.resolveGatewayContext)?.resolveGatewayContext;
+        return (
+          !incoming ||
+          !existing ||
+          (getCanonicalGatewayContextResolver(incoming) ?? incoming) ===
+            (getCanonicalGatewayContextResolver(existing) ?? existing)
+        );
+      },
       onCancel: (items) => {
         for (const item of items) {
           pendingNotices.delete(item);
@@ -74,9 +91,11 @@ const notices = resolveGlobalSingleton(
             if (selected.length > 0) {
               const target = combineSessionEventTargetsForHost(selected.map((item) => item.target));
               const occurrences = selected.map((item) => item.occurrence);
-              const receipt = enqueueSessionEventForHost(
-                occurrences.map((event) => event.text).join("\n"),
-                {
+              const resolveGatewayContext = selected.findLast(
+                (n) => n.resolveGatewayContext,
+              )?.resolveGatewayContext;
+              const dispatch = () =>
+                enqueueSessionEventForHost(occurrences.map((event) => event.text).join("\n"), {
                   agentId: latest.agentId,
                   sessionKey: latest.sessionKey,
                   source: "session_state",
@@ -96,8 +115,12 @@ const notices = resolveGlobalSingleton(
                       { assertCurrent: () => assertSessionEventTargetCurrent(target) },
                     );
                   },
-                },
-              );
+                });
+              const receipt = resolveGatewayContext
+                ? withPluginRuntimeGatewayContextResolver(resolveGatewayContext, dispatch, {
+                    inheritRequestScope: false,
+                  })
+                : dispatch();
               const outcome = await receipt.settled;
               if (outcome.status === "failed") {
                 throw new Error(outcome.error ?? "Session state notice failed");
@@ -192,6 +215,7 @@ export function enqueueSessionStateNotice(params: {
           agentId,
           target,
           occurrence,
+          resolveGatewayContext: getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext,
         });
       }
       return undefined;
