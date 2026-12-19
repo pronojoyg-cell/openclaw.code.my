@@ -31,6 +31,7 @@ import {
   inspectNewerRecoveryHistory,
   needsPostCoreRepair,
   isFreshUnacknowledgedAbandonedUpdateRun,
+  isPendingUpdateRunActivation,
   recordedUpdateRunDrivers,
 } from "../../infra/update-run-activity.js";
 import { listUnverifiedDataAtRisk } from "../../infra/update-run-data-at-risk.js";
@@ -106,9 +107,14 @@ async function repairUpdate(opts: UpdateFinalizeOptions): Promise<void> {
   });
   let activeRuns = listUpdateRuns({ active: true, limit: 100 }, options);
   const inheritedRunId = env[UPDATE_RUN_ID_ENV];
-  let admission = inspectUpdateRepairDriverAdmission(activeRuns, inheritedRunId);
+  let admission = inspectUpdateRepairDriverAdmission(activeRuns, inheritedRunId, undefined, {
+    preservePendingActivation: true,
+  });
   const reconcileUnderRepairOwnership = async (repairOwnership: UpdateRecoveryFence) => {
     for (const run of activeRuns) {
+      if (isPendingUpdateRunActivation(run)) {
+        continue;
+      }
       const reconciled = await reconcileAbandonedUpdateRunsAsync(
         { explicit: true, runIds: [run.runId] },
         { ...options, repairOwnership },
@@ -124,7 +130,9 @@ async function repairUpdate(opts: UpdateFinalizeOptions): Promise<void> {
       }
     }
     activeRuns = listUpdateRuns({ active: true, limit: 100 }, options);
-    admission = inspectUpdateRepairDriverAdmission(activeRuns, inheritedRunId);
+    admission = inspectUpdateRepairDriverAdmission(activeRuns, inheritedRunId, undefined, {
+      preservePendingActivation: true,
+    });
   };
   if (
     admission.kind === "conflict" &&
@@ -374,7 +382,14 @@ async function repairUpdate(opts: UpdateFinalizeOptions): Promise<void> {
 
   assertConfigWriteAllowedInCurrentMode({ env });
   const currentRuns = listUpdateRuns({ active: true, limit: 100 }, options);
-  const currentAdmission = inspectUpdateRepairDriverAdmission(currentRuns, inheritedRunId);
+  const currentAdmission = inspectUpdateRepairDriverAdmission(
+    currentRuns,
+    inheritedRunId,
+    undefined,
+    {
+      preservePendingActivation: true,
+    },
+  );
   if (currentAdmission.kind === "conflict") {
     throw new Error(currentAdmission.message);
   }
