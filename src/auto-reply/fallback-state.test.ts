@@ -234,3 +234,29 @@ it("keeps the safety filter reason on a later turn that starts on the fallback",
     }),
   ).toBe("↪️ Model Fallback: fallback/b (selected primary/a; provider safety filter declined)");
 });
+
+it("uses a bounded tool-policy label instead of unknown in channel fallback notices", () => {
+  const reasonLabel = "the harness cannot enforce this chat's tool restrictions";
+  const attempts = [
+    {
+      provider: "primary",
+      model: "a",
+      error:
+        "OpenCode cannot block `exec`, which this chat's tool policy denies. private-diagnostic-canary",
+      reason: "unknown" as const,
+      reasonLabel,
+    },
+  ];
+  const { reasonSummary, attemptSummaries } = transition({ attempts });
+  expect(reasonSummary).toBe(reasonLabel);
+  expect(attemptSummaries).toEqual([`primary/a ${reasonLabel}`]);
+  expect(buildFallbackNotice({ ...pair("primary", "a", "fallback", "b"), attempts })).toBe(
+    `↪️ Model Fallback: fallback/b (selected primary/a; ${reasonLabel})`,
+  );
+  expect(JSON.stringify({ reasonSummary, attemptSummaries })).not.toContain(
+    "private-diagnostic-canary",
+  );
+  expect(transition({ attempts: [{ ...attempt, reason: "unknown" }] }).reasonSummary).toBe(
+    "unknown",
+  );
+});
