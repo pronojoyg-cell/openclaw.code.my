@@ -26,6 +26,7 @@ export type ScratchCleanupTarget = {
   root: string;
   kind: "checkout" | "coverage";
   isLive: () => boolean;
+  shouldSkipEntry?: (name: string) => boolean;
   prepare?: () => Promise<void>;
 };
 
@@ -270,6 +271,11 @@ export async function cleanScratch(params: {
         let relativePath = cursor.pending;
         let stat: Awaited<ReturnType<Root["stat"]>>;
         if (relativePath !== undefined) {
+          if (target.shouldSkipEntry?.(path.basename(relativePath))) {
+            result.scanned++;
+            delete cursor.pending;
+            continue;
+          }
           try {
             stat = await root.stat(relativePath);
           } catch (error) {
@@ -288,8 +294,9 @@ export async function cleanScratch(params: {
           }
           names++;
           if (
-            target.kind === "coverage" &&
-            (!next.value.isDirectory || !/^node-coverage-.+/u.test(next.value.name))
+            target.shouldSkipEntry?.(next.value.name) ||
+            (target.kind === "coverage" &&
+              (!next.value.isDirectory || !/^node-coverage-.+/u.test(next.value.name)))
           ) {
             await countInspection();
             continue;
