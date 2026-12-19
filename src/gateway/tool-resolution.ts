@@ -370,6 +370,7 @@ export async function resolveGatewayScopedTools(
   let messageToolAvailable = true;
   const openClawToolOptions: Parameters<typeof createOpenClawToolsAsync>[0] = {
     ...commonToolOptions(),
+    spawnRequesterChatType: params.chatType,
     fsPolicy: resolveCapturedOpenClawToolsFsPolicy(
       {
         config: params.cfg,

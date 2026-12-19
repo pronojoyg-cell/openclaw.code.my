@@ -276,18 +276,6 @@ export async function spawnAcpDirect(
   const subagentStore = resolveSubagentCapabilityStore(parentSessionKey, {
     cfg,
   });
-  const requesterState = await resolveAcpSpawnRequesterState({
-    cfg,
-    parentSessionKey,
-    requesterAgentId,
-    ownerAgentId,
-    spawnMode,
-    requestThreadBinding,
-    streamToParentRequested,
-    ctx,
-    assertActive: ctx.assertActive,
-  });
-  ctx.assertActive?.();
   const ownership = resolveSubagentSpawnOwnership({
     cfg,
     agentSessionKey: ctx.agentSessionKey,
@@ -301,6 +289,19 @@ export async function spawnAcpDirect(
   });
   ctx.assertActive?.();
   const requesterEntry = requesterTarget.store[requesterTarget.canonicalKey];
+  const requesterState = await resolveAcpSpawnRequesterState({
+    cfg,
+    parentSessionKey,
+    requesterAgentId,
+    ownerAgentId,
+    spawnMode,
+    requestThreadBinding,
+    streamToParentRequested,
+    ctx,
+    requesterEntry,
+    assertActive: ctx.assertActive,
+  });
+  ctx.assertActive?.();
   const completionRequesterSessionId = requesterEntry?.sessionId;
   const completionRequesterLifecycleRevision = requesterEntry?.lifecycleRevision;
   const hasSubagentEnvelope = await withPreparedSessionCapabilityRead(() =>

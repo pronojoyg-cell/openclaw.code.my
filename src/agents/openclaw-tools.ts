@@ -204,7 +204,8 @@ function* createOpenClawToolsSteps(
   AnyAgentTool[],
   AnyAgentTool[]
 > {
-  const { captured: options, personalInstructionsEnabled } = prepared;
+  const { captured, personalInstructionsEnabled } = prepared;
+  const { spawnRequesterChatType, ...options } = captured;
   const resolvedConfig = options.config;
   const sessionConfig = options?.sessionConfigSource === "runtime" ? undefined : resolvedConfig;
   const activeProjectKeys = options?.preparedModelRuntime?.activeProjectKeys ?? [];
@@ -693,7 +694,10 @@ function* createOpenClawToolsSteps(
     }),
     ...(embedded ? [] : createHostedConversationTools(options, sessionAgentId, sessionConfig)),
     !embedded || options?.allowGatewaySubagentBinding === true
-      ? createSessionsSpawnTool(sessionsSpawnToolOptions)
+      ? createSessionsSpawnTool({
+          ...sessionsSpawnToolOptions,
+          currentChatType: spawnRequesterChatType ?? options.currentChatType,
+        })
       : null,
     ...swarmToolGroups.agentsWait,
     createSessionsYieldTool({

@@ -1,4 +1,5 @@
 import type { CyberAccessProgram } from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
+import type { ChatType } from "../../channels/chat-type.js";
 import type { TelegramPostingRestriction } from "../../channels/telegram-posting-restrictions.types.js";
 import type { ReplyToMode } from "../../config/types.base.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -25,6 +26,7 @@ export type SessionsSpawnToolOptions = {
   currentMessagingTarget?: string;
   currentChannelId?: string;
   currentThreadTs?: string;
+  currentChatType?: ChatType;
   currentConversationOrigin?: import("../../gateway/mcp-grant-store.js").McpCurrentConversationOrigin;
   currentMessageId?: string | number;
   replyToMode?: ReplyToMode;

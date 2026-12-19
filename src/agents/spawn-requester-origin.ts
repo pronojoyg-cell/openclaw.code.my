@@ -2,10 +2,15 @@ import {
   normalizeOptionalString,
   normalizeOptionalThreadValue,
 } from "@openclaw/normalization-core/string-coerce";
-import type { ChatType } from "../channels/chat-type.js";
+import { normalizeChatType, type ChatType } from "../channels/chat-type.js";
+import type { SessionEntry } from "../config/sessions/types.js";
 import type { ReplyToMode } from "../config/types.base.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { McpCurrentConversationOrigin } from "../gateway/mcp-grant-store.js";
+import {
+  loadFacadeModuleAtLocationSync,
+  resolveBundledPublicSurfaceLocation,
+} from "../plugin-sdk/facade-loader.js";
 import { resolveFirstBoundAccountId } from "../routing/bound-account-read.js";
 import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 
@@ -72,6 +77,46 @@ function extractRequesterPeer(
   return { peerId: value || undefined, peerKind: inferredKind };
 }
 
+function isTelegramPrivateTopic(params: {
+  requesterTo?: string;
+  requesterThreadId?: string | number;
+  requesterChatType?: ChatType;
+  requesterSessionEntry?: Pick<SessionEntry, "chatType" | "delivery">;
+}): boolean {
+  const location = resolveBundledPublicSurfaceLocation({
+    dirName: "telegram",
+    artifactBasename: "session-key-api.js",
+  });
+  if (!location) {
+    return false;
+  }
+  const entry = params.requesterSessionEntry;
+  const delivery = entry?.delivery;
+  const route = {
+    to: params.requesterTo,
+    threadId: params.requesterThreadId,
+    chatType: normalizeChatType(params.requesterChatType),
+    ...(delivery?.kind === "external" &&
+    (delivery.context.channel ?? delivery.origin.provider)?.trim().toLowerCase() === "telegram"
+      ? {
+          sessionTo: delivery.context.to ?? delivery.origin.to,
+          sessionChatType: normalizeChatType(entry?.chatType ?? delivery.origin.chatType),
+        }
+      : {}),
+  };
+  let api: { isTelegramPrivateTopicRoute?: (params: typeof route) => boolean } | undefined;
+  try {
+    api = loadFacadeModuleAtLocationSync<{
+      isTelegramPrivateTopicRoute?: (params: typeof route) => boolean;
+    }>({ location });
+  } catch {
+    return false;
+  }
+  return typeof api?.isTelegramPrivateTopicRoute === "function"
+    ? api.isTelegramPrivateTopicRoute(route)
+    : false;
+}
+
 export function resolveRequesterOriginForChild(params: {
   cfg: OpenClawConfig;
   targetAgentId: string;
@@ -80,6 +125,8 @@ export function resolveRequesterOriginForChild(params: {
   requesterAccountId?: string;
   requesterTo?: string;
   requesterThreadId?: string | number;
+  requesterChatType?: ChatType;
+  requesterSessionEntry?: Pick<SessionEntry, "chatType" | "delivery">;
   requesterGroupSpace?: string | null;
   requesterMemberRoleIds?: string[];
 }) {
@@ -87,9 +134,15 @@ export function resolveRequesterOriginForChild(params: {
     params.requesterChannel,
     params.requesterTo,
   );
+  const isCrossAgent = params.targetAgentId !== params.requesterAgentId;
+  const preserveRequesterAccount =
+    isCrossAgent &&
+    params.requesterChannel?.trim().toLowerCase() === "telegram" &&
+    Boolean(normalizeOptionalString(params.requesterAccountId)) &&
+    isTelegramPrivateTopic(params);
   const rawPeerIdAlias = params.requesterTo?.trim();
   const boundAccountId =
-    params.requesterChannel && params.targetAgentId !== params.requesterAgentId
+    params.requesterChannel && isCrossAgent && !preserveRequesterAccount
       ? resolveFirstBoundAccountId({
           cfg: params.cfg,
           channelId: params.requesterChannel,
@@ -116,6 +169,7 @@ export type SpawnRequesterConversationSource = {
   currentMessagingTarget?: string;
   currentChannelId?: string;
   currentThreadTs?: string | number;
+  currentChatType?: ChatType;
   currentConversationOrigin?: McpCurrentConversationOrigin;
 };
 
