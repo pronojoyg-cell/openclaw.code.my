@@ -206,9 +206,17 @@ describe("approved OpenClaw ID account menu", () => {
   );
 
   it("offers reset to a signed-in local v2 operator instead of legacy key operations", async () => {
-    const current = status({ link: linked });
+    const current = status({
+      link: {
+        ...linked,
+        version: 2,
+        accountUnlinkUrl: "https://claws.example.test/?unlink=example",
+      },
+    });
     await signIn(current);
     const { labels } = menu(current, undefined, true);
+    expect(labels).toContain("Unlink from OpenClaw ID");
+    expect(labels).not.toContain("Signed-in devices");
     expect(labels).toContain("Reset remote access");
     expect(labels).not.toContain("Move to new keys");
   });
@@ -497,6 +505,7 @@ describe("approved OpenClaw ID account menu", () => {
     expect(text).toContain("Another copy of this claw is running");
     expect(text).toContain("studio-e61zr.crabd.xyz");
     expect(text).toContain("stop the Gateway on the old computer");
+    expect(text).toContain("up to 5 minutes");
     const ids = createRoot((dispose) => {
       const flat = (items: readonly MenuEntry[]): string[] =>
         items.flatMap((item) =>
