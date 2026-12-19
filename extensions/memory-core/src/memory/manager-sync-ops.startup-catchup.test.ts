@@ -24,6 +24,7 @@ import {
   recordMemorySessionTombstonesInDatabase,
 } from "../memory-session-tombstones.js";
 import * as cpuRuntime from "./manager-cpu-worker-runtime.js";
+import type { MemoryReindexProgress } from "./manager-sync-base.js";
 import {
   SessionStartupCatchupHarness as Harness,
   cleanupSessionStartupCatchupFixtures,
@@ -481,7 +482,6 @@ describe("session startup catch-up", () => {
       expect(timerContexts).toEqual([{ turn: undefined, pendingInput: undefined }]);
 
       await vi.advanceTimersByTimeAsync(31_000);
-      await harness.waitForCorpusList();
       await harness.waitForSessionSync();
 
       expect(harness.indexedPaths).toEqual([session.corpusPath]);
@@ -531,7 +531,7 @@ describe("session startup catch-up", () => {
           storePath: session.storePath,
         }),
       ).resolves.toBe(true);
-      await harness.waitForCorpusList();
+      await harness.waitForSessionSync();
       expect(harness.getPendingArchiveFiles()).toHaveLength(1);
 
       await flushSessionSync(harness, 31_000);
@@ -545,6 +545,195 @@ describe("session startup catch-up", () => {
       harness.stopTranscriptListener();
     }
   });
+
+  it("coalesces 200 notifications, slices later arrivals, and filters both corpus snapshots", async () => {
+    const harness = await Harness.create([]);
+    const subscription = vi.spyOn(memoryFoundation, "onInternalSessionTranscriptUpdate");
+    const files = Array.from({ length: 718 }, (_, i) => path.join(stateDir, `archive-${i}.jsonl`));
+    const archive = (sessionFile: string): memorySessions.SessionTranscriptCorpusEntry => ({
+      agentId: "main",
+      sessionId: path.basename(sessionFile),
+      sessionFile,
+      artifactKind: "archive-artifact",
+    });
+    const sqlite = (file: string) => ({ ...archive(file), transcriptSource: "sqlite" as const });
+    const removed = path.join(stateDir, "removed.jsonl");
+    const shadowSqlite = path.join(stateDir, "shadow-sqlite.jsonl");
+    const liveSqlite = path.join(stateDir, "live-sqlite.jsonl");
+    const unknown = path.join(stateDir, "not-listed.jsonl");
+    Object.defineProperty(harness, "reindexProgress", {
+      value: {
+        memoryComplete: false,
+        completedSessionFiles: new Set(),
+        changedSessionFiles: new Set(),
+        changedSessionTargets: new Map(),
+        yielded: false,
+        corpusEntries: [archive(path.relative(process.cwd(), removed)), sqlite(shadowSqlite)],
+      } satisfies MemoryReindexProgress,
+    });
+    const held = Promise.withResolvers<void>();
+    const list = vi
+      .spyOn(harness, "listSessionCorpusEntries")
+      .mockImplementation(async (targets) => {
+        await held.promise;
+        return (targets?.archiveFiles ?? []).flatMap((file) =>
+          file === liveSqlite ? [sqlite(file)] : files.includes(file) ? [archive(file)] : [],
+        );
+      });
+    try {
+      harness.startTranscriptListener();
+      const receive = subscription.mock.calls[0]![0];
+      const notify = (sessionFile: string) => receive({ sessionFile });
+      const first = [...files.slice(0, 197), removed, liveSqlite];
+      for (const file of [...first, first[0]!]) {
+        notify(file);
+      }
+      await Promise.resolve();
+      expect(list.mock.calls.map(([targets]) => targets?.archiveFiles)).toEqual([first]);
+      const later = [...files.slice(197, -1), shadowSqlite, unknown];
+      later.forEach(notify);
+      await Promise.resolve();
+      expect(list).toHaveBeenCalledTimes(1);
+      held.resolve();
+      await harness.waitForSessionSync();
+      expect(list.mock.calls.slice(1).map(([targets]) => targets?.archiveFiles)).toEqual(
+        [0, 256, 512].map((i) => later.slice(i, i + 256)),
+      );
+      notify(files.at(-1)!);
+      await harness.waitForSessionSync();
+      expect(list.mock.lastCall?.[0]?.archiveFiles).toEqual([files.at(-1)]);
+      expect(new Set(harness.getPendingArchiveFiles())).toEqual(new Set([...files, removed]));
+    } finally {
+      held.resolve();
+      await harness.waitForSessionSync();
+      harness.stopTranscriptListener();
+      list.mockRestore();
+      subscription.mockRestore();
+    }
+  });
+
+  it("retries a write-once archive after a failed corpus listing without another notification", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const archive = await writeSessionFile("thread.jsonl.deleted.2026-08-01T11-00-00.000Z");
+    const harness = await Harness.create([]);
+    const subscription = vi.spyOn(memoryFoundation, "onInternalSessionTranscriptUpdate");
+    const list = vi
+      .spyOn(memorySessions, "listSessionTranscriptCorpusEntriesForAgent")
+      .mockRejectedValueOnce(new Error("controlled discovery failure"));
+    try {
+      harness.startTranscriptListener();
+      const notify = subscription.mock.calls[0]![0];
+      notify({ sessionFile: archive.filePath });
+      await harness.waitForSessionSync();
+      expect(list).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await harness.waitForSessionSync();
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(harness.getPendingArchiveFiles()).toEqual([archive.filePath]);
+    } finally {
+      harness.stopTranscriptListener();
+      list.mockRestore();
+      subscription.mockRestore();
+    }
+  });
+
+  it("bounds pending paths during a stall and recovers an overflow archive on periodic reconciliation", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const archive = await writeSessionFile(
+      "overflow.jsonl.reset.2026-08-01T11-00-00.000Z",
+      "overflow memory",
+    );
+    const harness = await Harness.create([], true);
+    const subscription = vi.spyOn(memoryFoundation, "onInternalSessionTranscriptUpdate");
+    const held = Promise.withResolvers<memorySessions.SessionTranscriptCorpusEntry[]>();
+    const list = vi.spyOn(harness, "listSessionCorpusEntries").mockReturnValueOnce(held.promise);
+    try {
+      harness.startTranscriptListener();
+      const notify = subscription.mock.calls[0]![0];
+      notify({ sessionFile: path.join(stateDir, "held.jsonl") });
+      await Promise.resolve();
+      for (let i = 0; i < 1024; i++) {
+        notify({ sessionFile: path.join(stateDir, `${i}.jsonl`) });
+      }
+      notify({ sessionFile: archive.filePath });
+      held.resolve([]);
+      await harness.waitForSessionSync();
+      expect(list.mock.calls.map(([targets]) => targets?.archiveFiles?.length)).toEqual([
+        1, 256, 256, 256, 255,
+      ]);
+      await flushSessionSync(harness, 5 * 60_000 + 1);
+      expect(harness.indexedContents).toEqual(["User: overflow memory"]);
+    } finally {
+      held.resolve([]);
+      await harness.waitForSessionSync();
+      harness.stopTranscriptListener();
+      list.mockRestore();
+      subscription.mockRestore();
+    }
+  });
+
+  it("caps automatic listing attempts and gives fresh notifications a new retry", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const harness = await Harness.create([]);
+    const subscription = vi.spyOn(memoryFoundation, "onInternalSessionTranscriptUpdate");
+    const list = vi.spyOn(harness, "listSessionCorpusEntries").mockRejectedValue(new Error("busy"));
+    try {
+      harness.startTranscriptListener();
+      const notify = subscription.mock.calls[0]![0];
+      for (const [i, name] of ["first.jsonl", "later.jsonl"].entries()) {
+        notify({ sessionFile: path.join(stateDir, name) });
+        await harness.waitForSessionSync();
+        await vi.advanceTimersByTimeAsync(2_000);
+        await harness.waitForSessionSync();
+        expect(list).toHaveBeenCalledTimes(2 * (i + 1));
+      }
+    } finally {
+      harness.stopTranscriptListener();
+      list.mockRestore();
+      subscription.mockRestore();
+    }
+  });
+
+  it.each(["during discovery", "during backoff"])(
+    "stops %s without rearming indexing or retry",
+    async (when) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const harness = await Harness.create([]);
+      const subscription = vi.spyOn(memoryFoundation, "onInternalSessionTranscriptUpdate");
+      const held = Promise.withResolvers<memorySessions.SessionTranscriptCorpusEntry[]>();
+      const list = vi.spyOn(harness, "listSessionCorpusEntries").mockReturnValue(held.promise);
+      const file = path.join(stateDir, "once.jsonl");
+      try {
+        harness.startTranscriptListener();
+        const notify = subscription.mock.calls[0]![0];
+        notify({ sessionFile: file });
+        await Promise.resolve();
+        if (when === "during backoff") {
+          held.reject(new Error("busy"));
+          await harness.waitForSessionSync();
+        }
+        harness.stopTranscriptListener();
+        held.resolve([
+          {
+            agentId: "main",
+            sessionId: "once",
+            sessionFile: file,
+            artifactKind: "archive-artifact",
+          },
+        ]);
+        await harness.waitForSessionSync();
+        expect(harness.getPendingArchiveFiles()).toEqual([]);
+        await flushSessionSync(harness, 31_000);
+        expect(list).toHaveBeenCalledOnce();
+        expect(harness.syncCalls).toEqual([]);
+      } finally {
+        held.resolve([]);
+        harness.stopTranscriptListener();
+        list.mockRestore();
+        subscription.mockRestore();
+      }
+    },
+  );
 
   it.each(["thread.trajectory.jsonl.reset.2026-06-23T10-00-00.000Z.zst"])(
     "ignores non-corpus session artifact updates for %s",
@@ -565,9 +754,10 @@ describe("session startup catch-up", () => {
         harness.startTranscriptListener();
         assert.isDefined(listener);
         listener({ sessionFile: session.filePath });
-        await harness.waitForCorpusList();
+        await harness.waitForSessionSync();
         await flushSessionSync(harness, 31_000);
 
+        expect(harness.corpusListCalls).toBe(0);
         expect([harness.getPendingArchiveFiles(), harness.getDirtyArchiveFiles()]).toEqual([
           [],
           [],
