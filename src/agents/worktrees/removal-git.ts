@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { constants as fsConstants, lstatSync, type Dirent, type Stats } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { hasErrnoCode } from "../../infra/errno.js";
 import { isMissingPathError } from "../../infra/errors.js";
 import { withContentGitSlot } from "../../infra/git-content-budget.js";
 import { runtimeProcessEntrypoints } from "../../infra/runtime-process-entrypoints.js";
@@ -292,6 +293,207 @@ export async function prepareSnapshotBranchDeletion(
     throw new Error(`Cannot bind branch cleanup to ${snapshotRef}; checkout preserved.`);
   }
   return deletionOptions;
+}
+
+const RAW_PATH_SEP = Buffer.from(path.sep);
+
+function joinRawPath(dir: Buffer, name: Buffer): Buffer {
+  return dir.length > 0 && dir[dir.length - 1] === RAW_PATH_SEP[0]
+    ? Buffer.concat([dir, name])
+    : Buffer.concat([dir, RAW_PATH_SEP, name]);
+}
+
+function wrapWorktreePermissionError(target: string | Buffer, error: unknown): never {
+  if (hasErrnoCode(error, "EACCES") || hasErrnoCode(error, "EPERM")) {
+    const displayTarget = Buffer.isBuffer(target) ? target.toString("utf8") : target;
+    throw Object.assign(
+      new Error(
+        `Permission denied: cannot remove worktree entries inside ${displayTarget}; restore directory permissions and retry.`,
+        { cause: error },
+      ),
+      { code: "EACCES" },
+    );
+  }
+  throw error;
+}
+
+export type WorktreeRemovalPreflight = {
+  unverifiedEmptyDirs: Buffer[];
+};
+
+function createEaccesError(cause?: unknown): NodeJS.ErrnoException {
+  return Object.assign(new Error("EACCES", cause ? { cause } : undefined), { code: "EACCES" });
+}
+
+function isStickyRestricted(dirStat: Stats, euid: number | undefined): boolean {
+  return euid !== undefined && euid !== 0 && (dirStat.mode & 0o1000) !== 0 && dirStat.uid !== euid;
+}
+
+export async function assertWorktreeRemovable(
+  rootPath: string,
+  signal?: AbortSignal,
+): Promise<WorktreeRemovalPreflight> {
+  const unverifiedEmptyDirs: Buffer[] = [];
+  if (process.platform === "win32") {
+    return { unverifiedEmptyDirs };
+  }
+  signal?.throwIfAborted();
+  const rootBuffer = Buffer.from(rootPath);
+  const parent = path.dirname(rootPath);
+  const rootStat = await fs.lstat(rootBuffer).catch((error: unknown) => {
+    if (isMissingPathError(error)) {
+      return undefined;
+    }
+    wrapWorktreePermissionError(parent, error);
+  });
+  if (!rootStat) {
+    return { unverifiedEmptyDirs };
+  }
+  const euid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
+  try {
+    await fs.access(parent, fsConstants.W_OK | fsConstants.X_OK);
+  } catch (error) {
+    wrapWorktreePermissionError(parent, error);
+  }
+  const parentStat = await fs.lstat(parent).catch(missingPathOrThrow);
+  if (parentStat && isStickyRestricted(parentStat, euid) && rootStat.uid !== euid) {
+    wrapWorktreePermissionError(parent, createEaccesError());
+  }
+  if (!rootStat.isDirectory()) {
+    return { unverifiedEmptyDirs };
+  }
+  const pending: Array<{ path: Buffer; stat: Stats }> = [{ path: rootBuffer, stat: rootStat }];
+  while (pending.length > 0) {
+    signal?.throwIfAborted();
+    const { path: dir, stat: dirStat } = pending.pop()!;
+    const sticky = isStickyRestricted(dirStat, euid);
+    let dirents: Dirent[] | undefined;
+    let rawNames: Buffer[] | undefined;
+    try {
+      const decoded = dir.toString("utf8");
+      if (!sticky && Buffer.from(decoded, "utf8").equals(dir)) {
+        const candidates = await fs.readdir(decoded, { withFileTypes: true });
+        if (!candidates.some((entry) => entry.name.includes("\uFFFD"))) {
+          dirents = candidates;
+        }
+      }
+      if (!dirents) {
+        rawNames = await fs.readdir(dir, { encoding: "buffer" });
+      }
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        continue;
+      }
+      if (hasErrnoCode(error, "EACCES") || hasErrnoCode(error, "EPERM")) {
+        const stat = await fs.lstat(dir).catch(missingPathOrThrow);
+        if (!stat) {
+          continue;
+        }
+        if (stat.isDirectory() && !dir.equals(rootBuffer) && stat.nlink <= 2) {
+          const originalMode = stat.mode & 0o7777;
+          if (euid !== undefined && stat.uid === euid && (originalMode & 0o400) === 0) {
+            let empty = false;
+            try {
+              await fs.chmod(dir, originalMode | 0o400);
+              try {
+                const probe = await fs.readdir(dir, { encoding: "buffer" });
+                empty = probe.length === 0;
+              } finally {
+                await fs.chmod(dir, originalMode).catch(() => undefined);
+              }
+            } catch {
+              empty = false;
+            }
+            if (empty) {
+              continue;
+            }
+          } else if (euid !== undefined && euid !== 0 && stat.uid !== euid) {
+            unverifiedEmptyDirs.push(dir);
+            continue;
+          }
+        }
+      }
+      wrapWorktreePermissionError(dir, error);
+    }
+    const entryCount = dirents ? dirents.length : (rawNames?.length ?? 0);
+    if (entryCount === 0) {
+      continue;
+    }
+    try {
+      await fs.access(dir, fsConstants.W_OK | fsConstants.X_OK);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        continue;
+      }
+      wrapWorktreePermissionError(dir, error);
+    }
+    const statTargets: Buffer[] = [];
+    if (dirents) {
+      for (const entry of dirents) {
+        if (entry.isDirectory()) {
+          statTargets.push(joinRawPath(dir, Buffer.from(entry.name, "utf8")));
+        } else if (
+          !entry.isFile() &&
+          !entry.isSymbolicLink() &&
+          !entry.isBlockDevice() &&
+          !entry.isCharacterDevice() &&
+          !entry.isFIFO() &&
+          !entry.isSocket()
+        ) {
+          statTargets.push(joinRawPath(dir, Buffer.from(entry.name, "utf8")));
+        }
+      }
+    } else if (rawNames) {
+      for (const name of rawNames) {
+        statTargets.push(joinRawPath(dir, name));
+      }
+    }
+    for (let offset = 0; offset < statTargets.length; offset += 64) {
+      const batch = statTargets.slice(offset, offset + 64);
+      const stats = await Promise.allSettled(batch.map((child) => fs.lstat(child)));
+      for (const [index, result] of stats.entries()) {
+        if (result.status === "rejected") {
+          if (isMissingPathError(result.reason)) {
+            continue;
+          }
+          wrapWorktreePermissionError(dir, result.reason);
+        }
+        const childStat = result.value;
+        if (sticky && childStat.uid !== euid) {
+          wrapWorktreePermissionError(dir, createEaccesError());
+        }
+        if (childStat.isDirectory()) {
+          pending.push({ path: batch[index]!, stat: childStat });
+        }
+      }
+    }
+  }
+  return { unverifiedEmptyDirs };
+}
+
+export async function removeUnverifiedEmptyWorktreeDirs(
+  dirs: readonly Buffer[],
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const dir of dirs) {
+    signal?.throwIfAborted();
+    try {
+      await fs.rmdir(dir);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        continue;
+      }
+      if (
+        hasErrnoCode(error, "ENOTEMPTY") ||
+        hasErrnoCode(error, "EEXIST") ||
+        hasErrnoCode(error, "EACCES") ||
+        hasErrnoCode(error, "EPERM")
+      ) {
+        wrapWorktreePermissionError(dir, createEaccesError(error));
+      }
+      throw error;
+    }
+  }
 }
 
 export async function removeManagedCheckout(
