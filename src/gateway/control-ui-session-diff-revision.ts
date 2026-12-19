@@ -4,15 +4,13 @@ import os from "node:os";
 import nodePath from "node:path";
 import { unavailableDiffRevision, type DiffReadTiming } from "../infra/diff-read-timing.js";
 import { resolveExecutablePath } from "../infra/executable-path.js";
+import { createGitCommandError } from "../infra/git-exec.js";
 import type { GitReadOperations } from "../infra/git-read-operations.js";
-import {
-  findGitRoot,
-  readGitMetadataDirectories,
-  readGitMetadataPrefix,
-} from "../infra/git-root.js";
+import { readGitMetadataDirectories, readGitMetadataPrefix } from "../infra/git-root.js";
 import { gitFilesystemEnvironmentRevision } from "../infra/git-worker-context.js";
 import { pruneMapToMaxSize } from "../infra/map-size.js";
-import { gitOutput, runPullRequestGit } from "./control-ui-session-prs-landing.js";
+import { findSessionGitRoot, runSessionGitDiscovery } from "../sessions/session-git-checkout.js";
+import { gitOutput } from "./control-ui-session-prs-landing.js";
 
 type GitInstallationFiles = { revision: string; config: string[]; attributes: string[] };
 let gitInstallationFiles:
@@ -26,11 +24,16 @@ const smallDiffRevisions = new Map<
   }
 >();
 
-async function readGitInstallationFiles(
+export async function readGitInstallationFiles(
   root: string,
   environment: string,
+  gitSearchPath?: string,
 ): Promise<GitInstallationFiles | null> {
-  const executable = resolveExecutablePath("git", { cwd: root, useCache: false });
+  const executable = resolveExecutablePath("git", {
+    cwd: root,
+    useCache: false,
+    env: gitSearchPath === undefined ? process.env : { PATH: gitSearchPath },
+  });
   if (!executable) {
     return null;
   }
@@ -44,21 +47,18 @@ async function readGitInstallationFiles(
   if (gitInstallationFiles?.key !== key) {
     const promise = Promise.allSettled(
       ["GIT_CONFIG_SYSTEM", "GIT_ATTR_SYSTEM"].map(async (variable) => {
-        const result = await runPullRequestGit(root, ["var", variable], {
+        const result = await runSessionGitDiscovery(root, ["var", variable], {
           maxOutputBytes: 64 * 1024,
           terminateOnOutputLimit: true,
         });
-        if (
-          result.termination === "exit" &&
-          result.code === 1 &&
-          !result.stdout.trim() &&
-          !result.stderr.trim()
-        ) {
+        if (result.termination !== "exit") {
+          throw createGitCommandError("git var", result);
+        }
+        if (result.code === 1 && !result.stdout.trim() && !result.stderr.trim()) {
           return [];
         }
         const paths = result.stdout.replace(/\n$/, "").split("\n").filter(Boolean);
-        return result.termination === "exit" &&
-          result.code === 0 &&
+        return result.code === 0 &&
           !result.stdoutTruncatedBytes &&
           paths.every((file) => nodePath.isAbsolute(file))
           ? paths
@@ -107,8 +107,8 @@ export async function readCheckoutDiffRevision(
   if (process.platform === "win32") {
     return unavailableDiffRevision(timing, "no-revision-platform");
   }
-  const root = findGitRoot(fs.realpathSync(cwd));
-  if (!root) {
+  const root = findSessionGitRoot(fs.realpathSync.native(cwd));
+  if (!root || nodePath.dirname(root).includes(nodePath.delimiter)) {
     return unavailableDiffRevision(timing, "no-revision-metadata");
   }
   const directories = readGitMetadataDirectories(root);
@@ -227,7 +227,7 @@ export async function readCheckoutDiffRevision(
     hasSparseCheckoutConfig ||= /sparsecheckout/i.test(config);
   }
   if (hasExcludesFile) {
-    const excludes = await runPullRequestGit(root, [
+    const excludes = await runSessionGitDiscovery(root, [
       "config",
       "--null",
       "--path",
@@ -333,7 +333,7 @@ export async function readCheckoutDiffRevision(
     smallDiffRevisions.set(memoKey, memo);
     return memo.revision;
   }
-  const status = await runPullRequestGit(
+  const status = await runSessionGitDiscovery(
     root,
     [
       ...(refreshIndex ? [] : ["--no-optional-locks"]),

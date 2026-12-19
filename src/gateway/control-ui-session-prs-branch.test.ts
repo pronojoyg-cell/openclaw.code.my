@@ -3,10 +3,22 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import * as worktreeGit from "../agents/worktrees/git.js";
+import { resolveExecutablePath } from "../infra/executable-path.js";
 import { runGitReadOperation } from "../infra/git-read-cache.js";
+import { resetGlobalSingletonLifecycleState } from "../shared/global-singleton.js";
 import {
   createSessionPullRequestsFixture,
   githubJson,
@@ -17,6 +29,8 @@ import {
 
 const { load: loadControlUiSessionPullRequests } = createSessionPullRequestsFixture();
 const branchIdentity = { ...context, branch: "feature" };
+const resetGitWorkers = () =>
+  resetGlobalSingletonLifecycleState(Symbol.for("openclaw.gitOperations"));
 
 describe("session branch diff stats", () => {
   const execFileAsync = promisify(execFile);
@@ -164,6 +178,191 @@ describe("session branch diff stats", () => {
     await git("checkout", "--detach");
     await expect(load()).resolves.toEqual(initial);
     expect(vi.mocked(globalThis.fetch).mock.calls).toHaveLength(0);
+  });
+
+  it("retries checkout discovery after a timeout or spawn failure without a revision change", async () => {
+    await initializeRepo();
+    await connectGithub();
+    const readContext = () => runGitReadOperation({ type: "checkout.context", input: { root } });
+    const { runGitBytes } = worktreeGit;
+    let attempts = 0;
+    vi.spyOn(worktreeGit, "runGitBytes").mockImplementation(async (cwd, args, options) => {
+      if (!args.includes("rev-parse") || ++attempts > 2) {
+        return runGitBytes(cwd, args, options);
+      }
+      if (attempts === 2) {
+        throw new Error("Git failed to start");
+      }
+      return {
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        code: null,
+        signal: "SIGTERM",
+        killed: true,
+        termination: "timeout",
+        timeoutMs: 120_000,
+        windowsEncoding: null,
+      };
+    });
+    await expect(readContext()).rejects.toThrow("Git did not finish");
+    await expect(readContext()).rejects.toThrow("Git failed to start");
+    await expect(readContext()).resolves.toMatchObject({ root, branch: "main" });
+  });
+
+  it("retries an interrupted origin lookup and distinguishes a missing origin", async () => {
+    await initializeRepo();
+    await connectGithub();
+    const nested = path.join(root, "nested");
+    await fs.mkdir(nested);
+    const readContext = () =>
+      runGitReadOperation({ type: "checkout.context", input: { root: nested } });
+    const { runGitBytes } = worktreeGit;
+    let interrupt = true;
+    vi.spyOn(worktreeGit, "runGitBytes").mockImplementation(async (cwd, args, options) => {
+      const result = await runGitBytes(cwd, args, options);
+      if (interrupt && args.includes("get-url") && args.includes("origin")) {
+        interrupt = false;
+        return {
+          ...result,
+          code: null,
+          signal: "SIGTERM",
+          termination: "signal",
+          stdout: Buffer.alloc(0),
+        };
+      }
+      return result;
+    });
+    await expect(readContext()).rejects.toThrow();
+    await expect(readContext()).resolves.toMatchObject({ root, repo: "openclaw" });
+    await git("remote", "remove", "origin");
+    await expect(readContext()).resolves.toBeNull();
+  });
+
+  it.each(["local", "worktree"])(
+    "rechecks a session symlink crossing the worktree configured with --%s",
+    async (scope) => {
+      await initializeRepo();
+      await trackRemote("main");
+      await connectGithub();
+      const app = path.join(root, "app");
+      const inside = path.join(app, "src");
+      const outside = path.join(root, "other");
+      const current = path.join(root, "current");
+      await fs.mkdir(inside, { recursive: true });
+      await fs.mkdir(outside);
+      if (scope === "worktree") {
+        await git("config", "extensions.worktreeConfig", "true");
+      }
+      await git("config", `--${scope}`, "core.worktree", app);
+      const load = (refresh = false) =>
+        loadControlUiSessionPullRequests(
+          { sessionKey: `agent:main:${scope}-worktree`, refresh },
+          { resolveGitRoot: async () => current },
+        );
+      vi.stubGlobal("fetch", routedFetch([]));
+      await fs.symlink(inside, current, "junction");
+      expect((await load()).repository?.repo).toBe("openclaw");
+      await fs.unlink(current);
+      await fs.symlink(outside, current, "junction");
+      expect.soft((await load()).repository).toBeUndefined();
+      expect.soft((await load(true)).repository).toBeUndefined();
+      await fs.unlink(current);
+      await fs.symlink(inside, current, "junction");
+      expect((await load()).repository?.repo).toBe("openclaw");
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "included",
+    "global",
+    "system",
+    ...(process.platform === "win32" ? [] : ["installation", "disabled"]),
+  ])("refreshes a nested subscription when only the %s origin changes", async (source) => {
+    await initializeRepo();
+    await trackRemote("main");
+    const origin = "https://github.com/example/checkout.git";
+    await git("remote", "add", "origin", origin);
+    await git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    const nested = path.join(root, "nested");
+    await fs.mkdir(nested);
+    const external = path.join(root, "external.config");
+    if (source === "included") {
+      await git("config", "include.path", external);
+    } else if (source === "global") {
+      vi.stubEnv("GIT_CONFIG_GLOBAL", external);
+    } else if (source === "system") {
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", "0");
+      vi.stubEnv("GIT_CONFIG_SYSTEM", external);
+    } else {
+      const binary = resolveExecutablePath("git", { cwd: root, useCache: false })!;
+      const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+      await fs.writeFile(
+        path.join(root, "git"),
+        `#!/bin/sh
+export GIT_CONFIG_SYSTEM="\${0%/*}/external.config"
+PATH=${quote(process.env.PATH ?? "")} exec ${quote(binary)} "$@"
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("GIT_CONFIG_SYSTEM", undefined);
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", source === "disabled" ? "1" : "0");
+      vi.stubEnv("PATH", `${root}${path.delimiter}${process.env.PATH ?? ""}`);
+      onTestFinished(resetGitWorkers);
+    }
+    const select = async (repo: string) => {
+      const url = `https://github.com/example/${repo}.git`;
+      await fs.writeFile(external, `[url "${url}"]\n\tinsteadOf = ${origin}\n`);
+      expect((await git("remote", "get-url", "origin")).stdout.trim()).toBe(
+        source === "disabled" ? origin : url,
+      );
+    };
+    const load = (refresh = false) =>
+      loadControlUiSessionPullRequests(
+        { sessionKey: `agent:main:${source}-origin`, refresh },
+        { resolveGitRoot: async () => nested },
+      );
+    vi.stubGlobal("fetch", routedFetch([]));
+    await select("project");
+    expect((await load()).repository?.repo).toBe(source === "disabled" ? "checkout" : "project");
+    await select("other");
+    expect((await load()).repository?.repo).toBe(source === "disabled" ? "checkout" : "other");
+    await select("third");
+    expect((await load(true)).repository?.repo).toBe(source === "disabled" ? "checkout" : "third");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the pushed tip on ordinary subscriptions with indexed Git settings", async () => {
+    await initializeFeatureWork({ trackFeature: true });
+    await connectGithub();
+    stubGithub();
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    onTestFinished(resetGitWorkers);
+    vi.stubEnv("GIT_CONFIG_KEY_0", "safe.directory");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", root.replaceAll(path.sep, "/"));
+    const load = () => loadCheckout("indexed-ref");
+    expect((await load()).branch?.createUrl).toBe(expectedBranch(1, 0, 1).createUrl);
+    await trackRemote("feature", "refs/remotes/origin/main");
+    const changed = await load();
+    expect(changed.branch).toMatchObject({ additions: 1, changedFiles: 1 });
+    expect(changed.branch?.createUrl).toBeUndefined();
+  });
+
+  it("keeps relative Git paths bound to the session folder when counting the whole branch", async () => {
+    await initializeFeatureWork({ trackFeature: true });
+    await connectGithub();
+    stubGithub();
+    const nested = path.join(root, "nested");
+    await fs.mkdir(nested);
+    await writeFile("new.txt", "new\n");
+    vi.stubEnv("GIT_DIR", "../.git");
+    onTestFinished(resetGitWorkers);
+    vi.stubEnv("GIT_WORK_TREE", "..");
+    const result = await loadControlUiSessionPullRequests(
+      { sessionKey: "agent:main:main" },
+      { resolveGitRoot: async () => nested },
+    );
+    expect(result.branch).toMatchObject({ additions: 2, changedFiles: 2 });
   });
 
   it("counts committed and uncommitted changes vs the origin default merge base", async () => {

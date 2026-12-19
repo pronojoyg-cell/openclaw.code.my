@@ -61,6 +61,7 @@ export type GitReadOperations = {
     input: {
       root: string;
       scope: "context" | "refs" | "worktree" | "diff";
+      gitSearchPath?: string;
       branch?: string;
       defaultBranch?: string;
       summaryOnly?: boolean;
@@ -84,6 +85,7 @@ export type GitReadOperations = {
   "pull-request.branch-facts": {
     input: {
       root: string;
+      sourceCwd?: string;
       branch: string;
       defaultBranch?: string;
       mergedHeads: readonly GitMergedPullHead[];

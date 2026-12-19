@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorktreeRemovalContentionError } from "../../agents/worktrees/errors.js";
+import * as worktreeGit from "../../agents/worktrees/git.js";
 import * as worktreeRegistryRead from "../../agents/worktrees/registry-read.js";
 import * as worktreeRegistry from "../../agents/worktrees/registry.js";
 import {
@@ -14,11 +15,15 @@ import {
 } from "../../config/runtime-snapshot.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveExecutablePath } from "../../infra/executable-path.js";
+import { runGitReadOperation } from "../../infra/git-read-cache.js";
 import { runGitWorkerOperation } from "../../infra/git-worker.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import * as execRunner from "../../process/exec-runner.js";
 import { captureSessionDiffBaseline } from "../../sessions/session-diff.js";
-import { collectCheckoutDiff } from "../../sessions/session-diff.runtime.js";
+import {
+  collectCheckoutDiff,
+  matchesSessionBaselineRoot,
+} from "../../sessions/session-diff.runtime.js";
 import { createDeferredCore } from "../../shared/deferred.js";
 import { drainGlobalSingletonLifecycleState } from "../../shared/global-singleton.js";
 import {
@@ -98,6 +103,8 @@ describe("loadSessionDiff", () => {
     loadSessionDiff({ sessionKey: "agent:main:s1", ...params });
   const baseline = (sessionId = "s1", cwd = repoRoot) =>
     captureSessionDiffBaseline({ cwd, sessionId });
+  const checkoutContext = (root: string) =>
+    runGitReadOperation({ type: "checkout.context", input: { root } }, { refresh: true });
   const write = (name: string, data: string | Buffer) =>
     fs.writeFileSync(path.join(repoRoot, name), data);
   const append = (name: string, data: string) => fs.appendFileSync(path.join(repoRoot, name), data);
@@ -747,6 +754,320 @@ describe("loadSessionDiff", () => {
     }
   });
 
+  it("respects the session's Git ceiling across nested reads and recovers when cleared", async () => {
+    seedRepo({ "note.txt": "initial\n" });
+    repoGit("remote", "add", "origin", "https://github.com/example/project.git");
+    append("note.txt", "edit\n");
+    const ceiling = path.join(repoRoot, "workspaces");
+    const cwd = path.join(ceiling, "one");
+    fs.mkdirSync(cwd, { recursive: true });
+    const alias = path.join(tempDir("openclaw-ceiling-"), "alias");
+    fs.symlinkSync(ceiling, alias, "junction");
+    mockSession(cwd);
+    expect(await checkoutContext(cwd)).toMatchObject({ root: repoRoot });
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", [tempDir("openclaw-other-"), alias].join(path.delimiter));
+    for (const summaryOnly of [false, true]) {
+      expect.soft((await readDiff({ summaryOnly })).unavailableReason).toBe("not_git");
+    }
+    expect.soft(await baseline("s1", cwd)).toBeUndefined();
+    expect.soft(await checkoutContext(cwd)).toBeNull();
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", undefined);
+    expect(await readDiff()).toMatchObject({ root: repoRoot, files: [{ path: "note.txt" }] });
+  });
+
+  it("checks the filesystem boundary before looking for a parent marker", async () => {
+    seedRepo({ "note.txt": "initial\n" });
+    const cwd = path.join(repoRoot, "nested");
+    fs.mkdirSync(cwd);
+    const stat = fs.statSync;
+    vi.spyOn(fs, "statSync").mockImplementation((file, options) => {
+      const result = stat(file, options);
+      if (file === cwd && result) {
+        Object.defineProperty(result, "dev", { value: -1 });
+      }
+      return result;
+    });
+    const lookups = vi.spyOn(fs, "lstatSync");
+    vi.stubEnv("GIT_DISCOVERY_ACROSS_FILESYSTEM", undefined);
+    expect((await collectCheckoutDiff({ cwd })).unavailableReason).toBe("not_git");
+    expect(lookups.mock.calls.some(([file]) => file === path.join(repoRoot, ".git"))).toBe(false);
+    for (const value of ["true", "2", "-1"]) {
+      vi.stubEnv("GIT_DISCOVERY_ACROSS_FILESYSTEM", value);
+      expect((await collectCheckoutDiff({ cwd })).root).toBe(repoRoot);
+    }
+    vi.stubEnv("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0");
+    expect((await collectCheckoutDiff({ cwd })).unavailableReason).toBe("not_git");
+  });
+
+  it("reads the same checkout when Git echoes unsupported path formatting options", async () => {
+    seedRepo({ "note.txt": "initial\n" });
+    repoGit("remote", "add", "origin", "https://github.com/example/project.git");
+    append("note.txt", "later\n");
+    const { runGitBytes } = worktreeGit;
+    vi.spyOn(worktreeGit, "runGitBytes").mockImplementation((cwd, args, options) =>
+      runGitBytes(
+        cwd,
+        args.map((arg) => arg.replace(/^--path-format=/, "--unknown-path-format=")),
+        options,
+      ),
+    );
+    const expected = { root: repoRoot, branch: "main" };
+    expect.soft(await checkoutContext(repoRoot)).toMatchObject({ ...expected, repo: "project" });
+    expect.soft(await baseline()).toMatchObject({ root: repoRoot, files: [{ path: "note.txt" }] });
+    for (const summaryOnly of [false, true]) {
+      expect
+        .soft(await readDiff({ summaryOnly }))
+        .toMatchObject({ ...expected, files: [{ path: "note.txt" }] });
+    }
+    vi.stubEnv("GIT_WORK_TREE", path.dirname(repoRoot));
+    expect(await checkoutContext(repoRoot)).toBeNull();
+    expect((await readDiff()).unavailableReason).toBe("not_git");
+  });
+
+  it("retains indexed Git settings for checkout discovery and subsequent reads", async () => {
+    seedRepo({ "note.txt": "initial\n" });
+    repoGit("remote", "add", "origin", "https://github.com/example/project.git");
+    write("new.txt", "new\n");
+    vi.stubEnv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "safe.directory");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", repoRoot.replaceAll(path.sep, "/"));
+    expect.soft(await readDiff()).toMatchObject({
+      root: repoRoot,
+      files: [{ path: "new.txt", additions: 1 }],
+    });
+    expect.soft(await baseline()).toMatchObject({ root: repoRoot, files: [{ path: "new.txt" }] });
+    expect(await checkoutContext(repoRoot)).toMatchObject({ root: repoRoot, repo: "project" });
+  });
+
+  it("keeps Changes, baselines and pull requests on the physical linked worktree", async () => {
+    seedRepo({ ".gitignore": "archive/\n", "note.txt": "initial\n" });
+    repoGit("remote", "add", "origin", "https://github.com/example/project.git");
+    const root = tempDir("openclaw-linked-");
+    repoGit("worktree", "add", "-qb", "topic", root);
+    const archive = path.join(root, "archive");
+    git(root, "init", "-q", "--bare", "-b", "backup", archive);
+    const cwd = path.join(repoRoot, "alias");
+    fs.symlinkSync(archive, cwd, "junction");
+    fs.appendFileSync(path.join(root, "note.txt"), "saved\n");
+    mockSession(cwd);
+
+    const checkout = { root, branch: "topic" };
+    expect.soft(await checkoutContext(cwd)).toMatchObject({ ...checkout, repo: "project" });
+    for (const summaryOnly of [true, false]) {
+      expect.soft(await readDiff({ summaryOnly })).toMatchObject({
+        ...checkout,
+        files: [{ path: "note.txt", additions: 1 }],
+      });
+    }
+    expect(await useBaseline("s1", cwd)).toMatchObject({ root, files: [{ path: "note.txt" }] });
+    expect((await readDiff()).files).toEqual([]);
+    fs.appendFileSync(path.join(root, "note.txt"), "later\n");
+    expect((await readDiff()).files[0]?.patch).toContain("+later");
+  });
+
+  it("stops at a damaged marker instead of reading the enclosing checkout", async () => {
+    seedRepo({ "outer.txt": "outer\n" });
+    repoGit("remote", "add", "origin", "https://github.com/example/outer.git");
+    const cwd = path.join(repoRoot, "inner");
+    fs.mkdirSync(cwd);
+    expect(await checkoutContext(cwd)).toMatchObject({ root: repoRoot, repo: "outer" });
+    const objects = path.join(repoRoot, ".git", "objects");
+    fs.renameSync(objects, `${objects}.saved`);
+    expect(await checkoutContext(cwd)).toBeNull();
+    fs.renameSync(`${objects}.saved`, objects);
+    expect(await checkoutContext(cwd)).toMatchObject({ root: repoRoot, repo: "outer" });
+    fs.mkdirSync(path.join(cwd, ".git"));
+    mockSession(cwd);
+    expect(
+      await runGitWorkerOperation({
+        type: "checkout.revision",
+        input: { root: cwd, scope: "diff" },
+      }),
+    ).toBeNull();
+    expect((await readDiff()).unavailableReason).toBe("not_git");
+    expect(await baseline("s1", cwd)).toBeUndefined();
+    expect(await checkoutContext(cwd)).toBeNull();
+  });
+
+  it.each([
+    ["GIT_WORK_TREE", "separate"],
+    ["core.worktree", "separate"],
+    ["GIT_WORK_TREE", "discovered"],
+    ["core.worktree", "discovered"],
+  ])("keeps a nested %s with %s metadata", async (binding, layout) => {
+    const root = path.join(repoRoot, "app");
+    const cwd = path.join(root, "src");
+    fs.mkdirSync(cwd, { recursive: true });
+    const marker = layout === "separate" ? root : repoRoot;
+    initRepo(marker);
+    git(marker, "remote", "add", "origin", "https://github.com/example/app.git");
+    git(marker, "commit", "--allow-empty", "-qm", "initial");
+    if (layout === "separate") {
+      const metadata = path.join(tempDir("openclaw-metadata-"), "app.git");
+      fs.renameSync(path.join(root, ".git"), metadata);
+      seedRepo({ "outer.txt": "parent\n" });
+      vi.stubEnv("GIT_DIR", metadata);
+    }
+    if (binding === "GIT_WORK_TREE") {
+      vi.stubEnv("GIT_WORK_TREE", root);
+    } else {
+      git(cwd, "config", "--local", "core.worktree", root);
+    }
+    expect(fs.realpathSync(git(cwd, "rev-parse", "--show-toplevel").trim())).toBe(root);
+    expect(await checkoutContext(repoRoot)).toBeNull();
+    write("outside.txt", "parent only\n");
+    fs.writeFileSync(path.join(root, "earlier.txt"), "before\n");
+    mockSession(cwd);
+    expect.soft(await checkoutContext(cwd)).toMatchObject({ root, branch: "main", repo: "app" });
+    expect
+      .soft(await useBaseline("s1", cwd))
+      .toMatchObject({ root, files: [{ path: "earlier.txt" }] });
+    fs.writeFileSync(path.join(root, "later.txt"), "after\n");
+    for (const summaryOnly of [false, true]) {
+      expect.soft(await readDiff({ summaryOnly })).toMatchObject({
+        root,
+        branch: "main",
+        files: [{ path: "later.txt" }],
+      });
+    }
+    fs.writeFileSync(path.join(cwd, ".git"), "gitdir: missing\n");
+    expect((await readDiff()).unavailableReason).toBe("not_git");
+    expect(await checkoutContext(cwd)).toBeNull();
+    expect(await baseline("s1", cwd)).toBeUndefined();
+  });
+
+  it.each(["GIT_WORK_TREE", "core.worktree", "marker"])(
+    "reads the selected GIT_DIR when the %s root has its own repository",
+    async (binding) => {
+      seedRepo({ "note.txt": "resident\n" });
+      repoGit("remote", "add", "origin", "https://github.com/example/resident.git");
+      const nested = path.join(repoRoot, "nested");
+      fs.mkdirSync(nested);
+      const cwd = binding === "marker" ? repoRoot : nested;
+      expect(await checkoutContext(cwd)).toMatchObject({ branch: "main", repo: "resident" });
+
+      const other = tempDir("openclaw-selected-");
+      initRepo(other);
+      git(other, "checkout", "-qb", "review");
+      git(other, "remote", "add", "origin", "https://github.com/example/selected.git");
+      fs.writeFileSync(path.join(other, "note.txt"), "alternate\n");
+      git(other, "add", ".");
+      git(other, "commit", "-qm", "review");
+      if (binding === "core.worktree") {
+        git(other, "config", "--local", "core.worktree", repoRoot);
+      } else if (binding === "GIT_WORK_TREE") {
+        vi.stubEnv("GIT_WORK_TREE", repoRoot);
+      }
+      const metadata = path.join(other, ".git");
+      vi.stubEnv("GIT_DIR", metadata);
+      expect(fs.realpathSync(git(cwd, "rev-parse", "--absolute-git-dir").trim())).toBe(metadata);
+      const checkout = { root: repoRoot, branch: "review" };
+      mockSession(cwd);
+      expect.soft(await checkoutContext(cwd)).toMatchObject({ ...checkout, repo: "selected" });
+      expect.soft((await readDiff()).files[0]?.patch).toContain("-alternate");
+      expect.soft(await useBaseline("s1", cwd)).toMatchObject({
+        root: repoRoot,
+        files: [{ path: "note.txt" }],
+      });
+      write("later.txt", "after\n");
+      for (const summaryOnly of [false, true]) {
+        expect.soft(await readDiff({ summaryOnly })).toMatchObject({
+          ...checkout,
+          files: [{ path: "later.txt" }],
+        });
+      }
+      if (binding === "marker") {
+        fs.renameSync(path.join(repoRoot, ".git", "objects"), path.join(repoRoot, "saved"));
+      } else {
+        write("nested/.git", "gitdir: ../.git\n");
+      }
+      expect((await readDiff()).unavailableReason).toBe("not_git");
+      expect(await checkoutContext(cwd)).toBeNull();
+      expect(await baseline("s1", cwd)).toBeUndefined();
+    },
+  );
+
+  it.each(["ordinary", "linked"])(
+    "requires an unbound GIT_DIR to match the %s ancestor's own metadata",
+    async (layout) => {
+      initRepo(repoRoot);
+      repoGit("remote", "add", "origin", "https://github.com/example/project.git");
+      repoGit("commit", "--allow-empty", "-qm", "initial");
+      const root = tempDir("openclaw-ancestor-");
+      if (layout === "linked") {
+        repoGit("worktree", "add", "-qb", "topic", root);
+      } else {
+        initRepo(root);
+        git(root, "remote", "add", "origin", "https://github.com/example/other.git");
+        git(root, "commit", "--allow-empty", "-qm", "other");
+      }
+      const cwd = path.join(root, "app");
+      fs.mkdirSync(cwd);
+      fs.writeFileSync(path.join(root, "sibling.txt"), "before\n");
+      mockSession(cwd);
+      const context = () => runGitReadOperation({ type: "checkout.context", input: { root: cwd } });
+      vi.stubEnv("GIT_DIR", git(root, "rev-parse", "--absolute-git-dir").trim());
+      const expected = { root, files: [{ path: "sibling.txt" }] };
+      expect(await readDiff({ summaryOnly: true })).toMatchObject(expected);
+      expect(await baseline("s1", cwd)).toMatchObject(expected);
+      expect(await context()).toMatchObject({
+        root,
+        branch: layout === "linked" ? "topic" : "main",
+      });
+
+      vi.stubEnv("GIT_DIR", path.join(repoRoot, ".git"));
+      for (const summaryOnly of [false, true]) {
+        expect
+          .soft(await readDiff({ summaryOnly }))
+          .toMatchObject({ unavailableReason: "not_git", files: [] });
+      }
+      expect.soft(await baseline("s1", cwd)).toBeUndefined();
+      expect.soft(await context()).toBeNull();
+
+      vi.stubEnv("GIT_WORK_TREE", cwd);
+      expect(await readDiff({ summaryOnly: true })).toMatchObject({ root: cwd, files: [] });
+      expect(await context()).toMatchObject({ root: cwd, branch: "main", repo: "project" });
+    },
+  );
+
+  it("requires an explicit containing worktree when the Git directory is separate", async () => {
+    seedRepo({ "note.txt": "initial\n" });
+    repoGit("remote", "add", "origin", "https://github.com/example/project.git");
+    const metadata = path.join(tempDir("openclaw-metadata-"), "repo");
+    fs.renameSync(path.join(repoRoot, ".git"), metadata);
+    const cwd = path.join(repoRoot, "nested");
+    fs.mkdirSync(cwd);
+    append("note.txt", "change\n");
+    mockSession(cwd);
+    vi.stubEnv("GIT_DIR", metadata);
+    expect((await readDiff()).unavailableReason).toBe("not_git");
+    expect(await baseline("s1", cwd)).toBeUndefined();
+    expect(await checkoutContext(cwd)).toBeNull();
+
+    vi.stubEnv("GIT_WORK_TREE", path.dirname(metadata));
+    expect((await readDiff()).unavailableReason).toBe("not_git");
+    vi.stubEnv("GIT_DIR", path.relative(cwd, metadata));
+    vi.stubEnv("GIT_WORK_TREE", "..");
+    const expected = { root: repoRoot, branch: "main" };
+    expect(await checkoutContext(cwd)).toMatchObject({ ...expected, repo: "project" });
+    expect(await readDiff()).toMatchObject({ ...expected, files: [{ path: "note.txt" }] });
+    vi.stubEnv("GIT_WORK_TREE", undefined);
+    vi.stubEnv("GIT_DIR", metadata);
+    repoGit("config", "core.worktree", repoRoot);
+    expect(await baseline("s1", cwd)).toMatchObject({
+      root: repoRoot,
+      files: [{ path: "note.txt" }],
+    });
+    expect(await checkoutContext(cwd)).toMatchObject(expected);
+    vi.stubEnv("GIT_DIR", path.join(metadata, "missing"));
+    vi.stubEnv("GIT_WORK_TREE", repoRoot);
+    expect((await readDiff()).unavailableReason).toBe("not_git");
+    vi.stubEnv("GIT_DIR", undefined);
+    expect(await baseline("s1", cwd)).toBeUndefined();
+    expect(await checkoutContext(cwd)).toBeNull();
+  });
+
   it("reports staged files and filters the session baseline before the first sha256 commit", async () => {
     initFiles({ "staged.txt": "line one\nline two\n" }, "sha256");
     repoGit("add", "staged.txt");
@@ -810,6 +1131,14 @@ describe("loadSessionDiff", () => {
     const result = await readDiff();
     expect(filePaths(result)).toEqual(addedPaths);
     expect(result.additions).toBe(0);
+  });
+
+  it("accepts Git's Windows separators only for the same baseline root", () => {
+    const root = String.raw`C:\work\project`;
+    expect(matchesSessionBaselineRoot("C:/work/project", root, "win32")).toBe(true);
+    expect(matchesSessionBaselineRoot("C:/work/other", root, "win32")).toBe(false);
+    expect(matchesSessionBaselineRoot("C:/work/other/../project", root, "win32")).toBe(false);
+    expect(matchesSessionBaselineRoot("/work/project", "/work\\project", "linux")).toBe(false);
   });
 
   it("ignores a baseline from an older session generation", async () => {
@@ -1006,6 +1335,35 @@ describe("loadSessionDiff", () => {
       expect(filePaths(await readDiff())).toContain("nested/empty/new.txt");
       write(".gitignore", "");
       expect(filePaths(await readDiff({ summaryOnly: true }))).toContain("ignored.txt");
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "retries Git installation probes after a timeout without restarting the worker",
+    async () => {
+      seedRepo({ "tracked.txt": "base\n" });
+      await drainGlobalSingletonLifecycleState("restart");
+      const probe = vi.spyOn(worktreeGit, "runGitBytes").mockResolvedValueOnce({
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        code: null,
+        signal: "SIGTERM",
+        killed: true,
+        termination: "timeout",
+        timeoutMs: 120_000,
+        windowsEncoding: null,
+      });
+      const readRevision = () =>
+        runGitWorkerOperation({
+          type: "checkout.revision",
+          input: { root: repoRoot, scope: "diff", summaryOnly: true },
+        });
+      expect(await readRevision()).toBeNull();
+      expect(probe.mock.calls[0]?.[1]).toContain("var");
+      expect(await readRevision()).not.toBeNull();
+      expect((await readDiff({ summaryOnly: true })).files).toEqual([]);
+      append("tracked.txt", "edit\n");
+      expect(filePaths(await readDiff({ summaryOnly: true }))).toEqual(["tracked.txt"]);
     },
   );
 
