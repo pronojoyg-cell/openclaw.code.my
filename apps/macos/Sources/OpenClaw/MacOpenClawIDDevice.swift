@@ -541,15 +541,29 @@ final class MacOpenClawIDDeviceStore {
 }
 
 @MainActor
-private final class MacOpenClawIDV2Route {
+final class MacOpenClawIDV2Route {
+    typealias Lookup = @MainActor (MacOpenClawIDDevice) -> (OpenClawIDDiscoverySession?, OpenClawIDDiscoveryAccount)
+
     private let store: MacOpenClawIDDeviceStore
     private var device: MacOpenClawIDDevice
     private let route: OpenClawIDV2DialRoute
+    private let lookup: Lookup
+    private let retire: @MainActor (MacOpenClawIDDevice) async -> Void
 
-    init(store: MacOpenClawIDDeviceStore, device: MacOpenClawIDDevice, channel: OpenClawIDV2Channel) {
+    init(
+        store: MacOpenClawIDDeviceStore,
+        device: MacOpenClawIDDevice,
+        channel: OpenClawIDV2Channel,
+        lookup: Lookup? = nil,
+        retire: (@MainActor (MacOpenClawIDDevice) async -> Void)? = nil)
+    {
         self.store = store
         self.device = device
         self.route = OpenClawIDV2DialRoute(channel)
+        self.lookup = lookup ?? { [store] in
+            (store.session(for: $0), OpenClawIDDiscoveryAccount(origin: $0.discoveryOrigin))
+        }
+        self.retire = retire ?? { [store] in await store.remove($0, origin: .elsewhere) }
     }
 
     func requireSelected() throws {
@@ -558,16 +572,17 @@ private final class MacOpenClawIDV2Route {
 
     func resolve() async throws -> OpenClawIDV2Channel {
         try self.requireSelected()
+        let (session, discovery) = self.lookup(self.device)
         do {
             let channel = try await self.route.resolve(
-                session: self.store.session(for: self.device),
-                discovery: OpenClawIDDiscoveryAccount(origin: self.device.discoveryOrigin),
+                session: session,
+                discovery: discovery,
                 persist: { try await self.persist($0) })
             try self.requireSelected()
             return channel
-        } catch OpenClawIDNodeEnrollmentError.ownerReset {
-            await self.store.remove(self.device, origin: .elsewhere)
-            throw OpenClawIDNodeEnrollmentError.ownerReset
+        } catch let error as OpenClawIDNodeEnrollmentError where error == .notAdmitted || error == .ownerReset {
+            await self.retire(self.device)
+            throw error
         }
     }
 
