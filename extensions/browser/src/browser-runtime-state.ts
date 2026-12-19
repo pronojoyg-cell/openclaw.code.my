@@ -3,9 +3,25 @@ import type {
   PluginStateKeyedStore,
   SessionEntryCurrentCheck,
 } from "openclaw/plugin-sdk/plugin-state-runtime";
+import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
 import { createPluginRuntimeStore } from "openclaw/plugin-sdk/runtime-store";
 import type { PluginRuntime } from "openclaw/plugin-sdk/runtime-store";
 import type { SessionBrowserDashboard } from "./browser-dashboard.types.js";
+
+export type BrowserLoginRequest = {
+  id: string;
+  sessionKey: string;
+  agentId: string;
+  tab: { target: "host"; profile: string; targetId: string };
+  expectedTarget: Awaited<ReturnType<PluginRuntime["system"]["captureSessionEventTarget"]>>;
+  sending?: boolean;
+  origin: string;
+  submitting?: boolean;
+  manual?: boolean;
+  clearInputs?: () => Promise<void>;
+  viewer?: AbortSignal;
+  closed?: true;
+};
 
 export type BrowserDashboardRegistration = {
   kind: "dashboard-registration";
@@ -27,8 +43,11 @@ export type BrowserStateRuntime = {
   sessionTabInitialization?: Promise<void>;
   sessionTabOperations: Map<BrowserSessionTabOperationKey, Promise<void>>;
   gateway?: PluginRuntime["gateway"];
+  system?: Pick<PluginRuntime["system"], "captureSessionEventTarget" | "enqueueSessionEvent">;
+  loginRequests?: Map<string, BrowserLoginRequest>;
+  activeTabObservers?: Map<AbortController, string>;
   dashboardOperations: Map<string, Promise<void>>;
-  dashboardEvents?: OpenClawPluginGatewayEvents;
+  gatewayEvents?: OpenClawPluginGatewayEvents;
   sessionDashboards?: Map<string, SessionBrowserDashboard>;
 };
 
@@ -42,6 +61,65 @@ const {
 });
 
 export { getBrowserStateRuntime, getOptionalBrowserStateRuntime, setBrowserStateRuntime };
+
+export function createBrowserTabObservation(viewer?: AbortSignal) {
+  const runtime = getOptionalBrowserStateRuntime();
+  const controller = new AbortController();
+  return {
+    signal: controller.signal,
+    select(targetId: string) {
+      const login = runtime?.loginRequests?.get(targetId);
+      if (login && (!viewer || viewer.aborted || login.viewer !== viewer || login.closed)) {
+        controller.abort();
+      }
+      controller.signal.throwIfAborted();
+      if (runtime) {
+        (runtime.activeTabObservers ??= new Map()).set(controller, targetId);
+      }
+    },
+    release() {
+      runtime?.activeTabObservers?.delete(controller);
+    },
+  };
+}
+
+export function stopBrowserTabObservations(runtime: BrowserStateRuntime, targetId: string) {
+  for (const [controller, selected] of runtime.activeTabObservers ?? []) {
+    if (selected === targetId) {
+      controller.abort();
+    }
+  }
+}
+
+export function browserLoginForTab(targetId: string, runtime = getOptionalBrowserStateRuntime()) {
+  return runtime?.loginRequests?.get(targetId);
+}
+
+export function browserLoginForSession(
+  sessionKey: string,
+  runtime = getOptionalBrowserStateRuntime(),
+) {
+  for (const login of runtime?.loginRequests?.values() ?? []) {
+    if (login.sessionKey === sessionKey) {
+      return login;
+    }
+  }
+  return undefined;
+}
+
+export function settleBrowserLogin(runtime: BrowserStateRuntime, login: BrowserLoginRequest) {
+  const requests = runtime.loginRequests;
+  if (requests?.get(login.tab.targetId) !== login) {
+    return;
+  }
+  stopBrowserTabObservations(runtime, login.tab.targetId);
+  requests.delete(login.tab.targetId);
+  try {
+    runtime.gatewayEvents?.emit("login_ended", login.id, { scope: "operator.admin" });
+  } catch {
+    createSubsystemLogger("browser").warn("Could not dismiss sign-in in other Browser panels.");
+  }
+}
 
 export function assertBrowserSessionTabAuthority(authority: BrowserSessionTabAuthority) {
   const runtime = authority.runtime ?? getBrowserStateRuntime();

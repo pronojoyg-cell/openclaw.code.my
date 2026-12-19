@@ -1,3 +1,4 @@
+import { t } from "../../i18n/index.ts";
 import {
   captureBrowserScreenshot,
   fetchBrowserScreenshotDataUrl,
@@ -24,6 +25,7 @@ import { sessionBrowserTabList } from "./browser-session-tab-list.ts";
 const ACTION_REFRESH_DELAY_MS = 350;
 
 interface BrowserPanelSnapshotHost extends BrowserPanelStateWriter<
+  | "login"
   | "running"
   | "canAutoResizeViewport"
   | "tabs"
@@ -66,6 +68,7 @@ interface BrowserPanelSnapshotHost extends BrowserPanelStateWriter<
     | "acceptSnapshot"
     | "retainTabSnapshot"
   >;
+  checkLogin(): void;
   clearUnavailableView(): boolean;
   syncUrlDraft(url: string): void;
   reportError(error: unknown): void;
@@ -139,6 +142,9 @@ export function createBrowserPanelSnapshot(controller: BrowserPanelSnapshotHost)
           ),
         );
         controller.clearUnavailableView();
+        if (!snapshot.running && snapshot.loginPending) {
+          controller.checkLogin();
+        }
         return "accepted";
       }
       return "rejected";
@@ -193,6 +199,16 @@ export function createBrowserPanelSnapshot(controller: BrowserPanelSnapshotHost)
       captureRevision = stream.frameRevision;
       const route = controller.operations.route;
       const host = controller.host;
+      if (
+        controller.login &&
+        controller.tabs.some(
+          (tab) => tab.id === targetId && tab.targetId === controller.login?.tab.targetId,
+        )
+      ) {
+        controller.setState("view", null);
+        controller.reportError(new Error(t("browser.signInReconnect")));
+        return;
+      }
       const shot = await captureBrowserScreenshot(client, targetId, controller.selectMenu?.id);
       if (!captureCurrent()) {
         return;

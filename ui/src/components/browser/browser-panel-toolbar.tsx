@@ -228,6 +228,9 @@ export function BrowserToolbar(
           props.controller.urlDraftEditing = false;
           if (!props.controller.loading) {
             props.controller.setState("urlDraft", activeUrl());
+            if (props.controller.login?.waitingFor === "address") {
+              props.controller.checkLogin();
+            }
           }
         }
       }}

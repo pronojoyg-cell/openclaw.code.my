@@ -1,13 +1,21 @@
 import { lookup as dnsLookup } from "node:dns";
+import { createPluginStateKeyedStoreForTests } from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import type { PluginRuntime } from "openclaw/plugin-sdk/runtime-store";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { withBrowserFetchPreconnect } from "../../test-fetch.js";
+import { finishBrowserLogin } from "../browser-login.js";
+import { browserLoginForTab, createBrowserTabObservation } from "../browser-runtime-state.js";
 import "../test-support/browser-security.mock.js";
 import "./server-context.chrome-test-harness.js";
 import { CDP_JSON_NEW_TIMEOUT_MS } from "./cdp-timeouts.js";
+import { CdpSocketError } from "./cdp-websocket.js";
 import * as cdpHelpers from "./cdp.helpers.js";
 import * as cdp from "./cdp.js";
+import { resolveProfile } from "./config.js";
 import { BrowserError, BrowserTargetAmbiguousError } from "./errors.js";
 import { InvalidBrowserNavigationUrlError } from "./navigation-guard.js";
+import { takeBrowserOperatorControl } from "./operator-control.js";
+import { withBrowserRequestScope } from "./request-scope.js";
 import {
   CLOSE_TAB_VERIFY_POLL_MS,
   CLOSE_TAB_VERIFY_WINDOW_MS,
@@ -24,6 +32,7 @@ import {
   volatileTabsBySession,
   type VolatileSessionTab,
 } from "./session-tab-process-state.js";
+import { sweepTrackedBrowserTabs } from "./session-tab-registry.js";
 import * as sessionTabStore from "./session-tab-store.js";
 import * as sessionTabTracking from "./session-tab-tracking.js";
 
@@ -149,11 +158,28 @@ function listOnly(tabs: () => ReturnType<typeof page>[]) {
 
 async function labeled() {
   const closed = new Set<string>();
+  const hidden = new Set<string>();
+  const lookup = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+    if (method !== "Target.getTargetInfo" || typeof params?.targetId !== "string") {
+      throw new Error("Unexpected target check");
+    }
+    if (closed.has(params.targetId)) {
+      throw new CdpSocketError("protocol", "No target with given id found");
+    }
+    return { targetInfo: { targetId: params.targetId } };
+  });
+  vi.spyOn(cdpHelpers, "withCdpSocket").mockImplementation(async (_url, run) => await run(lookup));
   const harness = setup(async (url) => {
     if (url.includes("/json/list")) {
       return Response.json(
-        [page("ABCDEF123456"), page("ABC999")].filter((tab) => !closed.has(tab.id)),
+        [
+          page("ABCDEF123456"),
+          page("ABC999", hidden.has("ABC999") ? "chrome://version/" : undefined),
+        ].filter((tab) => !closed.has(tab.id)),
       );
+    }
+    if (url.includes("/json/version")) {
+      return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:18800/devtools/browser/TEST" });
     }
     if (url.includes("/json/close/")) {
       closed.add(url.split("/json/close/")[1] ?? "");
@@ -166,7 +192,7 @@ async function labeled() {
   });
   await harness.openclaw.labelTab("ABCDEF123456", "docs");
   await harness.openclaw.labelTab("ABC999", "app");
-  return harness;
+  return { ...harness, closed, hidden, lookup };
 }
 
 function closingTab(listsBeforeGone: number) {
@@ -775,3 +801,175 @@ describe("browser tab selection and ownership", () => {
     expect(runtime.lastTargetId).toBe("POPUP");
   });
 });
+
+it("keeps sign-in pending until the operator releases the browser profile", async () => {
+  const browserControl = await import("../browser-control-state.js");
+  const state = makeState("openclaw");
+  vi.spyOn(browserControl, "getBrowserControlState").mockReturnValue(state);
+  const controller = new AbortController();
+  const { sessionKey, enqueueSessionEvent } = await signInRequest("held");
+  const login = browserLoginForTab("held");
+  if (!login) {
+    throw new Error("Expected pending sign-in");
+  }
+  const clearInputs = vi.fn(async () => {});
+  login.clearInputs = clearInputs;
+  takeBrowserOperatorControl(state, resolveProfile(state.resolved, "openclaw")!, {
+    connId: "other-window",
+    signal: controller.signal,
+    isCurrent: () => true,
+  });
+  try {
+    await finishBrowserLogin(sessionKey, "request", false);
+    expect(enqueueSessionEvent).not.toHaveBeenCalled();
+    expect(browserLoginForTab("held")?.id).toBe("request");
+    expect.soft(clearInputs).not.toHaveBeenCalled();
+  } finally {
+    controller.abort();
+  }
+  enqueueSessionEvent.mockReturnValueOnce({
+    id: "refused",
+    cancel: () => false,
+    accepted: Promise.resolve({ ok: false, error: "unavailable" }),
+    settled: Promise.resolve({ status: "completed", executionStarted: true, delivered: true }),
+  });
+  await expect(finishBrowserLogin(sessionKey, "request", false)).rejects.toThrow("unavailable");
+  expect(browserLoginForTab("held")).toBe(login);
+  expect.soft(clearInputs).not.toHaveBeenCalled();
+  await finishBrowserLogin(sessionKey, "request", false);
+  expect(clearInputs).toHaveBeenCalledOnce();
+  expect(enqueueSessionEvent).toHaveBeenCalledTimes(2);
+});
+
+it("acknowledges closing the sign-in tab in the window that owns it", async () => {
+  const { openclaw } = await labeled();
+  const { tab, enqueueSessionEvent } = await signInRequest("ABC999");
+  const login = browserLoginForTab(tab.targetId);
+  if (!login) {
+    throw new Error("Expected pending sign-in");
+  }
+  login.viewer = new AbortController().signal;
+  const toolTab = createBrowserTabObservation(login.viewer);
+  const closed = await withBrowserRequestScope({ toolTab }, () => openclaw.closeTab("app"));
+  expect(closed).toBe(tab.targetId);
+  expect(toolTab.signal.aborted).toBe(false);
+  expect(enqueueSessionEvent).toHaveBeenCalledOnce();
+});
+
+it("keeps the reservation on an uncertain close and cancels once Chromium confirms it", async () => {
+  const { openclaw, runtime, lookup } = await labeled();
+  const { tab, enqueueSessionEvent } = await signInRequest("ABC999");
+  runtime.lastTargetId = tab.targetId;
+  lookup.mockRejectedValueOnce(new CdpSocketError("timeout", "Target lookup timed out"));
+  await expect(openclaw.closeTab("app")).rejects.toThrow("Couldn’t confirm");
+  expect(runtime.lastTargetId).toBe(tab.targetId);
+  expect(browserLoginForTab(tab.targetId)?.id).toBe("request");
+  expect(enqueueSessionEvent).not.toHaveBeenCalled();
+  await openclaw.listTabs();
+  expect(browserLoginForTab(tab.targetId)).toBeUndefined();
+  expect(enqueueSessionEvent).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("cancelled"),
+    expect.objectContaining({ idempotencyKey: "request" }),
+  );
+});
+
+async function signInRequest(
+  targetId: string,
+  profile = "openclaw",
+  sessionKey = "agent:main:chat",
+) {
+  const enqueueSessionEvent = vi
+    .fn<PluginRuntime["system"]["enqueueSessionEvent"]>()
+    .mockReturnValue({
+      id: "closed",
+      cancel: () => false,
+      accepted: Promise.resolve({ ok: true }),
+      settled: Promise.resolve({ status: "completed", executionStarted: true, delivered: true }),
+    });
+  const captureSessionEventTarget = vi.fn<PluginRuntime["system"]["captureSessionEventTarget"]>();
+  const state = sessionTabStore.initializeBrowserSessionTabStore({
+    state: {
+      openKeyedStore: (options) => createPluginStateKeyedStoreForTests("browser", options),
+    },
+    system: { captureSessionEventTarget, enqueueSessionEvent },
+  });
+  const tab = { target: "host" as const, profile, targetId };
+  state.loginRequests = new Map([
+    [
+      tab.targetId,
+      {
+        id: "request",
+        origin: "https://example.test",
+        agentId: "main",
+        sessionKey,
+        tab,
+        expectedTarget: await captureSessionEventTarget("main", sessionKey),
+      },
+    ],
+  ]);
+  return { state, sessionKey, tab, enqueueSessionEvent };
+}
+
+it("does not release a filtered sign-in tab until Chromium confirms closure", async () => {
+  const { openclaw, hidden, closed } = await labeled();
+  const { state, tab, enqueueSessionEvent } = await signInRequest("ABC999");
+  hidden.add(tab.targetId);
+  const list = () => openclaw.listTabs({ includeOperatorPages: true });
+  expect((await list()).some((t) => t.targetId === tab.targetId)).toBe(false);
+  hidden.clear();
+  await expect(openclaw.ensureTabAvailable(tab.targetId)).resolves.toMatchObject({
+    targetId: tab.targetId,
+  });
+  expect(state.loginRequests?.has(tab.targetId)).toBe(true);
+  closed.add(tab.targetId);
+  await list();
+  expect(state.loginRequests?.size).toBe(0);
+  expect(enqueueSessionEvent).toHaveBeenCalledOnce();
+});
+
+it.each([{ idleMs: 10 }, { maxTabsPerSession: 1 }])(
+  "protects only pending sign-ins during cleanup with %j",
+  async (limits) => {
+    const { sessionKey, state } = await signInRequest("held", "openclaw", "agent:main:eviction");
+    seedVolatileTabActivity([
+      { targetId: "held", lastUsedAt: 1 },
+      { targetId: "idle", lastUsedAt: 2 },
+    ]);
+    const closeTab = vi.fn(async () => {});
+    const sweep = () =>
+      sweepTrackedBrowserTabs({
+        now: 100,
+        ...limits,
+        closeTab,
+        sessionFilter: (key) => key === sessionKey,
+      });
+    await sweep();
+    expect(closeTab).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ targetId: "idle" }));
+    await finishBrowserLogin(sessionKey, "request", true);
+    seedVolatileTabActivity([{ targetId: "recent", lastUsedAt: 99 }]);
+    closeTab.mockClear();
+    await sweep();
+    expect(closeTab).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ targetId: "held" }));
+    expect(state.loginRequests?.has("held")).toBe(false);
+  },
+);
+
+it.each(["pending", "handed back"])(
+  "keeps the %s sign-in tab during managed eviction",
+  async (phase) => {
+    const { openclaw, closed, cleanup } = setupManagedTabEviction();
+    const { sessionKey } = await signInRequest("OLD8", "openclaw", "agent:main:eviction");
+    seedVolatileTabActivity(
+      Array.from({ length: 8 }, (_, i) => ({
+        targetId: `OLD${8 - i}`,
+        lastUsedAt: i + 1,
+      })),
+    );
+    if (phase === "handed back") {
+      await finishBrowserLogin(sessionKey, "request", false);
+    }
+    await openclaw.openTab("http://127.0.0.1:3009");
+    await cleanup.promise;
+    expect(closed).toEqual(["http://127.0.0.1:18800/json/close/OLD7"]);
+  },
+);

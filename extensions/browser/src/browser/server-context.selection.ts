@@ -1,15 +1,17 @@
 import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
 import { formatErrorMessage, type SsrFPolicy } from "openclaw/plugin-sdk/security-runtime";
+import { closeBrowserLogin } from "../browser-login.js";
+import { getOptionalBrowserStateRuntime } from "../browser-runtime-state.js";
 import { assertChromeMcpCdpTransportAllowed } from "./cdp-reachability-policy.js";
 import { isOperatorOnlyBrowserPageUrl } from "./cdp-target-filter.js";
 import { fetchOk, normalizeCdpHttpBaseForJsonEndpoints } from "./cdp.helpers.js";
-import { appendCdpPath } from "./cdp.js";
+import { appendCdpPath, isCdpTargetGone } from "./cdp.js";
 import { getChromeMcpModule } from "./chrome-mcp.runtime.js";
 import type { ResolvedBrowserProfile } from "./config.js";
 import { BrowserError, BrowserTabNotFoundError } from "./errors.js";
 import { getBrowserProfileCapabilities } from "./profile-capabilities.js";
 import { getPwAiModule } from "./pw-ai-module.js";
-import { noteBrowserPageAccess } from "./request-scope.js";
+import { getBrowserRequestScope, noteBrowserPageAccess } from "./request-scope.js";
 import {
   CLOSE_TAB_VERIFY_POLL_MS,
   CLOSE_TAB_VERIFY_WINDOW_MS,
@@ -178,6 +180,7 @@ export function createProfileSelectionOps({
     if (!chosen) {
       throw new BrowserTabNotFoundError({ input: targetId ?? stickyTargetId });
     }
+    getBrowserRequestScope()?.toolTab?.select(chosen.targetId);
     if (
       !isOperatorOnlyBrowserPageUrl(chosen.url) &&
       !(options?.preserveWarmup && getProfileLifecycle(runtime).addressWarmupOnly)
@@ -189,7 +192,9 @@ export function createProfileSelectionOps({
 
   const resolveTabOrThrow = async (targetId: string, options?: BrowserTabTargetOptions) => {
     const tabs = await listTabs(options);
-    return resolveBrowserTabOrThrow(targetId, tabs, options?.exactTargetId);
+    const tab = resolveBrowserTabOrThrow(targetId, tabs, options?.exactTargetId);
+    getBrowserRequestScope()?.toolTab?.select(tab.targetId);
+    return tab;
   };
 
   const assertTabClosed = async (
@@ -199,10 +204,25 @@ export function createProfileSelectionOps({
     const deadline = performance.now() + CLOSE_TAB_VERIFY_WINDOW_MS;
     for (;;) {
       let stillOpen: boolean;
+      const reserved = getOptionalBrowserStateRuntime()?.loginRequests?.has(targetId);
       try {
-        stillOpen = (await listTabs(options)).some((tab) => tab.targetId === targetId);
+        stillOpen = reserved
+          ? !(await isCdpTargetGone({
+              cdpUrl: profile.cdpUrl,
+              cdpPolicy: getCdpControlPolicy(),
+              targetId,
+              signal: options?.signal,
+            }))
+          : (await listTabs(options)).some((tab) => tab.targetId === targetId);
       } catch (error) {
         options?.signal?.throwIfAborted();
+        if (reserved) {
+          throw new BrowserError(
+            "Couldn’t confirm whether the sign-in tab closed. Check the browser before trying again.",
+            500,
+            { cause: error },
+          );
+        }
         throw new BrowserError(
           `Close was requested but tab ${targetId} may still be open: ` +
             `the tab list could not be read (${formatErrorMessage(error)}). ` +
@@ -294,6 +314,8 @@ export function createProfileSelectionOps({
       return close();
     });
 
+    getBrowserRequestScope()?.toolTab?.release();
+    await closeBrowserLogin(resolvedTargetId);
     if (runtime.lastTargetId === resolvedTargetId) {
       runtime.lastTargetId = null;
     }

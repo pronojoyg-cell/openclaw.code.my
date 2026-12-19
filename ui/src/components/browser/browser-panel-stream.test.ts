@@ -768,6 +768,143 @@ describe("Browser panel streaming", () => {
     },
   );
 
+  const signIn = { id: "request", tab: otherRoute };
+  const status = { available: true, controlled: false, byYou: false, login: signIn };
+  const ended = { type: "event" as const, event: "plugin.browser.login_ended", payload: signIn.id };
+
+  it("keeps handback final when the reply is lost after notification", async () => {
+    const reply = createDeferred<unknown>();
+    const { controller, host, calls } = setup(async ({ path }) => {
+      if (path === "/control") {
+        return status;
+      }
+      return path === "/login" ? reply.promise : undefined;
+    });
+    host.sessionKey = "agent:main:chat";
+    controller.checkLogin();
+    await vi.advanceTimersByTimeAsync(0);
+    await receive(sockets.at(-1)!, screencastFrame());
+    expect(controller.login?.id).toBe(signIn.id);
+    const sending = controller.finishLogin(false);
+    await controller.finishLogin(false);
+    expect(calls("/login").map(([, request]) => request)).toMatchObject([
+      { method: "POST", body: { id: signIn.id } },
+    ]);
+    controller.handleGatewayEvent(ended);
+    reply.reject(new Error("Reply lost"));
+    await sending;
+    expect(controller.errorText).toBeNull();
+    expect(controller.login).toBeNull();
+  });
+
+  it("clears the last handback notice when another sign-in starts", async () => {
+    const { controller, host } = setup();
+    host.sessionKey = "agent:main:chat";
+    controller.setState("login", signIn);
+    await controller.finishLogin(false);
+    expect(controller.noticeText).toBe("Your agent can continue.");
+    controller.handleGatewayEvent({
+      type: "event",
+      event: "plugin.browser.login_requested",
+      payload: host.sessionKey,
+    });
+    expect(controller.noticeText).toBeNull();
+  });
+
+  it("does not restore a sign-in ended while status was in flight", async () => {
+    const reply = createDeferred<unknown>();
+    const { controller, host } = setup(async ({ path }) =>
+      path === "/control" ? reply.promise : undefined,
+    );
+    host.sessionKey = "agent:main:chat";
+    controller.checkLogin();
+    controller.handleGatewayEvent(ended);
+    reply.resolve(status);
+    await flush();
+    expect(controller.login).toBeNull();
+    expect(controller.controlAvailable).toBe(true);
+  });
+
+  it("retries pending cancellation when a preferred browser is stopped", async () => {
+    const { controller, host, calls } = setup(async ({ path, method }) => {
+      if (path === "/tabs") {
+        return { running: false, tabs: [], loginPending: true };
+      }
+      if (path === "/login" && method === "GET") {
+        return { pendingCancellationId: "closed" };
+      }
+      return undefined;
+    });
+    host.sessionKey = "agent:main:chat";
+    await controller.selectTab(otherRoute.targetId, otherRoute, { focusBrowserTab: false });
+    await flush();
+    expect(calls("/login").map(([, request]) => request)).toMatchObject([
+      { method: "GET" },
+      { method: "DELETE", body: { id: "closed" } },
+    ]);
+    expect(calls("/start")).toHaveLength(0);
+    expect(calls("/control")).toHaveLength(0);
+  });
+
+  it.each([
+    { tab: signIn.tab, newTab: true },
+    { tab: { ...otherRoute, profile: "openclaw" }, newTab: false },
+    { tab: { ...otherRoute, targetId: "other-profile-tab" }, newTab: false },
+  ])(
+    "keeps the draft during sign-in on $tab.profile (new tab: $newTab)",
+    async ({ tab, newTab }) => {
+      const { controller, host } = setup();
+      host.sessionKey = "agent:main:chat";
+      if (newTab) {
+        controller.beginNewTab();
+      } else {
+        await start(controller);
+      }
+      controller.urlDraftEditing = true;
+      const request = { id: "request", tab };
+      controller.setState("urlDraft", "https://example.test/new");
+      await controller.showLogin(request, true);
+      expect(controller.login?.id).toBe("request");
+      expect(controller.loginUnavailable).toBe(false);
+      expect(controller.pendingNewTab).toBe(newTab);
+      expect(controller.login?.waitingFor).toBe("address");
+      expect(controller.urlDraft).toBe("https://example.test/new");
+      controller.urlDraftEditing = false;
+      await controller.showLogin(request);
+      expect(controller.pendingNewTab).toBe(false);
+      expect(controller.operations.route?.profile).toBe(tab.profile);
+    },
+  );
+
+  it.each(["confirmed", "lost reply"])(
+    "reconciles the sign-in after an alias close (%s)",
+    async (outcome) => {
+      let closed = false;
+      const { controller, host, calls } = setup(async ({ path }) => {
+        if (path === "/tabs/tab-a") {
+          closed = true;
+          if (outcome === "lost reply") {
+            throw new Error("Close reply lost");
+          }
+          return { ok: true, targetId: signIn.tab.targetId };
+        }
+        if (path === "/control") {
+          return closed ? { ...status, login: null } : status;
+        }
+        return closed && path === "/tabs" ? { running: true, tabs: [] } : undefined;
+      });
+      host.sessionKey = "agent:main:chat";
+      controller.operations.resetRoute(otherRoute);
+      await start(controller);
+      expect(controller.login?.id).toBe(signIn.id);
+      const result = await controller.closeTab("tab-a");
+      await flush();
+      expect(result).toBe(outcome === "confirmed" ? true : "verified");
+      expect(calls("/tabs/tab-a")).toHaveLength(1);
+      expect(controller.login).toBeNull();
+    },
+  );
+
   it("lets an explicit refresh replace an action's error", async () => {
     const { controller } = setup();
     await controller.runAction(async () => {

@@ -92,6 +92,26 @@ it.each([undefined, "future-cause", "toString"])(
 afterEach(() => resetChatThreadState());
 
 describe("system notices through pending-to-history promotion", () => {
+  it.each([
+    ["Browser sign-in returned tab", "Your agent can check the page now."],
+    ["Browser sign-in completed. The user handed back tab", "Your agent can check the page now."],
+    ["Browser sign-in cancelled for", "Sign-in cancelled."],
+  ])("shows a plain browser notice for %s", (prefix, text) => {
+    const content = prefix + ' {"target":"host","profile":"work","targetId":"private-tab"}.';
+    const message = {
+      ...baseMessage,
+      content,
+      provenance: { kind: "internal_system", sourceTool: "plugin" },
+    };
+    const inputs = pending(message);
+    expect(render([], inputs)).toMatchObject([{ kind: "notice", text }]);
+    expect(render([message], inputs)).toMatchObject([{ kind: "notice", text }]);
+    expect(render([{ ...baseMessage, content }], [])).toMatchObject([
+      { kind: "group", role: "user" },
+    ]);
+    expect(message.content).toBe(content);
+  });
+
   it.each(["restart-sentinel", undefined, " restart-sentinel "])(
     "preserves %s presentation, search and turn boundaries",
     (sourceTool) => {

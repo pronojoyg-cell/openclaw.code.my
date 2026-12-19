@@ -1,5 +1,7 @@
 import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
 import { normalizeOptionalLowercaseString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { closeBrowserLogin } from "../browser-login.js";
+import { browserLoginForTab, getOptionalBrowserStateRuntime } from "../browser-runtime-state.js";
 import {
   assertChromeMcpCdpTransportAllowed,
   resolveCdpControlPolicy,
@@ -16,6 +18,7 @@ import {
 import {
   appendCdpPath,
   createTargetViaCdp,
+  isCdpTargetGone,
   normalizeCdpWsUrl,
   waitForCdpCommittedNavigationUrl,
 } from "./cdp.js";
@@ -249,8 +252,33 @@ export function createProfileTabOps({ profile, state, runtime }: TabOpsDeps): Pr
   };
 
   const listTabs = async (options?: BrowserOperationOptions): Promise<BrowserTab[]> => {
+    const requests = getOptionalBrowserStateRuntime()?.loginRequests;
+    const pending = requests?.size
+      ? [...requests.values()].filter((login) => login.tab.profile === profile.name)
+      : [];
     const tabs = await readTabs(options);
     options?.signal?.throwIfAborted();
+    for (const login of pending) {
+      const { targetId } = login.tab;
+      if (tabs.some((tab) => tab.targetId === targetId)) {
+        continue;
+      }
+      const gone = await isCdpTargetGone({
+        cdpUrl: profile.cdpUrl,
+        cdpPolicy: getCdpControlPolicy(),
+        targetId,
+        timeouts: getRemoteCdpActionTimeouts(),
+        signal: options?.signal,
+      }).catch(() => false);
+      options?.signal?.throwIfAborted();
+      if (
+        gone &&
+        requests?.get(targetId) === login &&
+        getOptionalBrowserStateRuntime()?.loginRequests === requests
+      ) {
+        await closeBrowserLogin(targetId);
+      }
+    }
     const aliased = assignTabAliases(
       runtime,
       tabs.filter((tab) => !isOperatorOnlyBrowserPageUrl(tab.url)),
@@ -283,6 +311,7 @@ export function createProfileTabOps({ profile, state, runtime }: TabOpsDeps): Pr
     const candidates = pageTabs.filter(
       (tab) =>
         tab.targetId !== keepTargetId &&
+        !browserLoginForTab(tab.targetId) &&
         !findRetainedBrowserDashboardTab(tab.targetId, profile.name, retained),
     );
     const excessCount = pageTabs.length - MANAGED_BROWSER_PAGE_TAB_LIMIT;
@@ -300,6 +329,9 @@ export function createProfileTabOps({ profile, state, runtime }: TabOpsDeps): Pr
         profile.name,
         () => {
           options?.signal?.throwIfAborted();
+          if (browserLoginForTab(tab.targetId)) {
+            return Promise.resolve();
+          }
           return fetchOk(
             appendCdpPath(cdpHttpBase, `/json/close/${tab.targetId}`),
             undefined,
