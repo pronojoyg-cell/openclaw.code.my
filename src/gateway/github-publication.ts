@@ -39,6 +39,7 @@ import {
 import {
   GitHubPublicationBranchCheckError,
   GitHubPublicationApiError,
+  GitHubPublicationKnownFailure,
   GitHubPublicationRecoveryPendingError,
   GitHubPublicationRequesterUnavailableError,
   GitHubPublicationSessionChangedError,
@@ -300,35 +301,61 @@ export function createGitHubPublicationCoordinator(params: {
             }
             const pullRequest = owner.loaded.entry.worktree?.githubPullRequest;
             const publishedBranch = row.head_commit ? row.branch : undefined;
-            const target = await prepareGitHubPublicationTarget({
+            const actor = requester.snapshot.actor;
+            const policy = requester;
+            const assertRequester = () => {
+              assertCurrent();
+              policy.assertCurrent();
+            };
+            const updateTargetDigest = gitHubPublicationUpdateTargetDigest(row);
+            let target = await prepareGitHubPublicationTarget({
               worktree: publishedBranch
                 ? { ...owner.worktree, branch: publishedBranch }
                 : owner.worktree,
               identity,
               pullRequest,
+              updateTargetDigest,
+              assertCurrent: assertRequester,
               ...(publishedBranch ? {} : { entry: owner.loaded.entry }),
             });
-            const actor = requester.snapshot.actor;
-            const policy = requester;
-            let continuing = pullRequest;
-            if (pullRequest) {
+            let assertPullRequestCurrent: (() => void) | undefined;
+            let continuing = pullRequest?.url ?? target.pullRequestUrl;
+            if (continuing) {
               const inspected = await inspectOwnGitHubPullRequest({
-                pullRequestUrl: pullRequest.url,
+                pullRequestUrl: continuing,
                 session: {
                   agentId: row.agent_id,
                   sessionKey: row.session_key,
                   sessionId: row.session_id,
                 },
                 requester: policy,
-                assertCurrent,
+                assertCurrent: assertRequester,
               }).catch((error: unknown) => {
                 if (row.head_commit && error instanceof GitHubPublicationReadUnavailableError) {
                   throw new GitHubPublicationUnconfirmedError(error.message);
                 }
                 throw new GitHubPublicationRequesterUnavailableError();
               });
+              if (
+                !pullRequest &&
+                (inspected.result.host !== target.githubHost ||
+                  inspected.result.base.repository.toLowerCase() !==
+                    target.repository.toLowerCase() ||
+                  inspected.result.head?.branch !== target.branch)
+              ) {
+                throw new GitHubPublicationKnownFailure(
+                  "The requested PR is not open on this publishing branch. No replacement PR was created.",
+                  { code: "github_rejected" },
+                );
+              }
+              assertPullRequestCurrent = inspected.assertCurrent;
               const remoteHead = inspected.result.head?.commit;
-              if (remoteHead) {
+              if (
+                remoteHead &&
+                (pullRequest ||
+                  inspected.result.head?.repository.toLowerCase() !==
+                    target.pushRepository.toLowerCase())
+              ) {
                 const ancestry = await runPublicationCommand(
                   ["git", "merge-base", "--is-ancestor", remoteHead, "HEAD"],
                   { cwd: owner.worktree.path },
@@ -342,7 +369,7 @@ export function createGitHubPublicationCoordinator(params: {
                 }
               }
               if (
-                pullRequest.origin === "session-publication" &&
+                pullRequest?.origin === "session-publication" &&
                 inspected.ownPublication &&
                 (inspected.result.state === "closed" || inspected.result.state === "merged")
               ) {
@@ -351,19 +378,28 @@ export function createGitHubPublicationCoordinator(params: {
                 await assertExistingPullRequestWriteAccess({
                   pullRequest: inspected.result,
                   identity,
-                  assertCurrent,
+                  assertCurrent: inspected.assertCurrent,
                   requirePublicRepositories: inspected.requirePublicRepositories,
                 });
+                if (!pullRequest && inspected.result.head) {
+                  target = {
+                    ...target,
+                    pushRepository: inspected.result.head.repository,
+                    pushOwner: inspected.result.head.repository.split("/")[0]!,
+                    baseBranch: inspected.result.base.branch,
+                  };
+                }
               }
             }
+            target = { ...target, pullRequestUrl: continuing };
             const published = await publishGitHubWorktree({
               row,
               cwd: owner.worktree.path,
               storePath: owner.loaded.storePath,
               readCurrentEntry: () => owner.loaded.entry,
               identity,
-              target: { ...target, ...(continuing ? { pullRequestUrl: continuing.url } : {}) },
-              updateTargetDigest: gitHubPublicationUpdateTargetDigest(row),
+              target,
+              updateTargetDigest,
               lastPublishedHead: row.head_commit ?? pullRequest?.head.commit,
               confirmed:
                 row.head_commit && row.source_head_commit && row.workspace_tree
@@ -373,9 +409,9 @@ export function createGitHubPublicationCoordinator(params: {
               participantDisplayName: publicationParticipantDisplayName(policy),
               assertWorkflowChangesAllowed: () =>
                 assertGitHubPublicationWorkflowChangesAllowed(policy),
-              assertCurrent,
+              assertCurrent: assertPullRequestCurrent ?? assertRequester,
               assertPullRequestReuse: (url) =>
-                assertParticipantPullRequestReuse(policy, url, assertCurrent),
+                assertParticipantPullRequestReuse(policy, url, assertRequester),
               recordHead: (facts) =>
                 store.updatePublishingFacts({
                   row,
@@ -436,7 +472,9 @@ export function createGitHubPublicationCoordinator(params: {
           } catch (error) {
             if (
               error instanceof GitHubPublicationUnconfirmedError ||
-              (row.head_commit && error instanceof GitHubPublicationApiError && !error.rejected)
+              (row.head_commit &&
+                (error instanceof GitHubPublicationReadUnavailableError ||
+                  (error instanceof GitHubPublicationApiError && !error.rejected)))
             ) {
               return publicationResult(row);
             }
