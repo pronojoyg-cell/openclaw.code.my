@@ -779,3 +779,25 @@ it("settles an already claimed native refresh after request closure without retu
     });
   });
 });
+
+it("keeps an unchanged access-only OAuth profile without identity metadata usable on request auth", async () => {
+  await withRequestFixture(async ({ state, authStore, controller, authState }) => {
+    const anonymousAccessOnly = {
+      type: "oauth" as const,
+      provider,
+      access: "synthetic-access-only-no-id",
+      expires: Date.now() + 3_600_000,
+    };
+    await state.writeAuthProfiles(storeWith(profileId, anonymousAccessOnly));
+    authStore.profiles[profileId] = anonymousAccessOnly;
+    await controller.initializeAuthProfile();
+    const capability = getProviderRequestAuth(authState.models.effective);
+    if (!capability) {
+      throw new Error("Missing request auth");
+    }
+    const resolved = await capability.resolve({});
+    expect(resolved.apiKey).toBe("synthetic-access-only-no-id");
+    expect(resolved.assertCurrent).not.toThrow();
+    controller.stopRuntimeAuthRefreshTimer();
+  });
+});
